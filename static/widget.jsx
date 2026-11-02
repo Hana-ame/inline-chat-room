@@ -13,26 +13,70 @@ const generateUUID = () => {
   });
 };
 
-// 把纯文本里的 http(s) URL 渲染成可点击链接（公告栏用）
-const renderTextWithLinks = (text) => {
+// 公告渲染：Markdown 子集（不解析 HTML，避免把后台内容当 HTML 注入）。
+//   1. `[显示文字](https://链接)` —— 显示文字与链接地址分开设置（主用途）；
+//   2. 裸 `https://...`            —— 兼容旧公告，自动转可点链接；
+//   3. 换行                        —— 保留（公告是多行文本）。
+// 只放行 http(s) 协议；其余字符一律按纯文本渲染（React 自动转义）。
+const ANNOUNCE_LINK_STYLE = {
+  color: "#c2410c",
+  textDecoration: "underline",
+  wordBreak: "break-all",
+};
+
+// 裸 URL 后面常直接跟中文标点/文字（"…/x?y=1，见群"）：URL 内不会出现这些字符，
+// 从第一个中文标点处截断，再把末尾的 ASCII 标点也剥回文本。
+const ANNOUNCE_URL_STOP = /[，。；：！？、）\]】」』"'…]/;
+const ANNOUNCE_TRAILING_PUNCT = /[.,;:!?]+$/;
+
+const splitAnnounceBareUrl = (token) => {
+  const stop = token.search(ANNOUNCE_URL_STOP);
+  let url = stop >= 0 ? token.slice(0, stop) : token;
+  let tail = stop >= 0 ? token.slice(stop) : "";
+  const trailing = url.match(ANNOUNCE_TRAILING_PUNCT);
+  if (trailing) {
+    tail = trailing[0] + tail;
+    url = url.slice(0, -trailing[0].length);
+  }
+  return { url, tail };
+};
+
+const renderAnnouncement = (text) => {
   if (!text) return null;
-  return String(text)
-    .split(/(https?:\/\/[^\s]+)/g)
-    .map((part, i) =>
-      /^https?:\/\//.test(part) ? (
-        <a
-          key={i}
-          href={part}
-          target="_blank"
-          rel="noopener noreferrer"
-          style={{ color: "#c2410c", textDecoration: "underline", wordBreak: "break-all" }}
-        >
-          {part}
+  const src = String(text);
+  const nodes = [];
+  // 顺序很重要：先匹配 Markdown 链接，再裸 URL，最后换行
+  const re = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s]+|\r?\n/g;
+  let last = 0;
+  let key = 0;
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    if (m.index > last) {
+      nodes.push(<span key={key++}>{src.slice(last, m.index)}</span>);
+    }
+    if (m[0] === "\n" || m[0] === "\r\n") {
+      nodes.push(<br key={key++} />);
+    } else if (m[1] !== undefined) {
+      // [显示文字](链接)
+      nodes.push(
+        <a key={key++} href={m[2]} target="_blank" rel="noopener noreferrer" style={ANNOUNCE_LINK_STYLE}>
+          {m[1]}
         </a>
-      ) : (
-        <span key={i}>{part}</span>
-      )
-    );
+      );
+    } else {
+      // 裸 URL：剥掉粘连的中文/ASCII 标点，标点仍按文本显示
+      const { url, tail } = splitAnnounceBareUrl(m[0]);
+      nodes.push(
+        <a key={key++} href={url} target="_blank" rel="noopener noreferrer" style={ANNOUNCE_LINK_STYLE}>
+          {url}
+        </a>
+      );
+      if (tail) nodes.push(<span key={key++}>{tail}</span>);
+    }
+    last = re.lastIndex;
+  }
+  if (last < src.length) nodes.push(<span key={key++}>{src.slice(last)}</span>);
+  return nodes;
 };
 
 // =============================================================================
@@ -816,7 +860,7 @@ const ChatApp = () => {
                 position: "relative",
               }}
             >
-              <span style={{ flex: 1, wordBreak: "break-word" }}>{renderTextWithLinks(announcement)}</span>
+              <span style={{ flex: 1, wordBreak: "break-word" }}>{renderAnnouncement(announcement)}</span>
               <span
                 style={{
                   cursor: "pointer",

@@ -34,6 +34,11 @@
   #err { color: #e5484d; font-size: 13px; margin-top: 8px; }
   .banner { background: #fff7ed; border: 1px solid #fed7aa; color: #9a3412;
             padding: 8px 12px; border-radius: 6px; font-size: 13px; margin-bottom: 12px; }
+  code { background: #f1f2f4; border-radius: 4px; padding: 1px 5px; font-size: 12px; }
+  .ann-preview { background: #fff7ed; border: 1px solid #fed7aa; color: #9a3412;
+                 padding: 8px 12px; border-radius: 6px; font-size: 13px;
+                 word-break: break-word; line-height: 1.6; }
+  .ann-preview a { color: #c2410c; }
 </style>
 </head>
 <body>
@@ -55,6 +60,12 @@
     <div class="card">
       <h2>悬浮公告（窗口顶部 + 角标红点）</h2>
       <textarea id="ann" placeholder="公告内容，留空则关闭公告"></textarea>
+      <div class="hint">
+        支持 Markdown 子集：<code>[显示文字](https://链接)</code> 可把显示文字与链接分开设置；
+        裸链接（https://...）也会自动转可点链接；换行会保留。不解析 HTML（按纯文本渲染，防 XSS）。
+      </div>
+      <div class="hint" style="margin-top:10px">前台预览：</div>
+      <div class="ann-preview" id="annPreview"><span class="hint">（空公告，前台不显示）</span></div>
       <div class="row">
         <button id="saveAnn">保存公告</button>
         <button id="clearAnn" class="ghost">清空公告</button>
@@ -107,6 +118,7 @@
       if (!r.ok) throw new Error("HTTP " + r.status);
       const d = await r.json();
       $("ann").value = d.text || "";
+      updateAnnPreview();
       $("loginCard").classList.add("hidden");
       $("panel").classList.remove("hidden");
       loadMessages();
@@ -127,6 +139,46 @@
       $("annStatus").textContent = "已保存 " + new Date().toLocaleTimeString();
       banner(text ? "公告已发布" : "公告已清空");
     } catch (e) { banner("保存失败：" + e.message); }
+  }
+
+  // 公告渲染：与 widget.jsx 的 renderAnnouncement 保持同一套 Markdown 子集
+  // （[显示文字](链接) + 裸 URL + 换行），后台只做预览，不解析 HTML。
+  function splitBareUrl(token) {
+    const stop = token.search(/[，。；：！？、）\]】」』"'…]/);
+    let url = stop >= 0 ? token.slice(0, stop) : token;
+    let tail = stop >= 0 ? token.slice(stop) : "";
+    const trailing = url.match(/[.,;:!?]+$/);
+    if (trailing) {
+      tail = trailing[0] + tail;
+      url = url.slice(0, -trailing[0].length);
+    }
+    return { url: url, tail: tail };
+  }
+
+  function renderAnn(text) {
+    if (!text) return '<span class="hint">（空公告，前台不显示）</span>';
+    const src = String(text);
+    let out = "", last = 0, m;
+    const re = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s]+|\r?\n/g;
+    while ((m = re.exec(src)) !== null) {
+      if (m.index > last) out += esc(src.slice(last, m.index));
+      if (m[0] === "\n" || m[0] === "\r\n") {
+        out += "<br>";
+      } else if (m[1] !== undefined) {
+        out += '<a href="' + esc(m[2]) + '" target="_blank" rel="noopener noreferrer">' + esc(m[1]) + "</a>";
+      } else {
+        const parts = splitBareUrl(m[0]);
+        out += '<a href="' + esc(parts.url) + '" target="_blank" rel="noopener noreferrer">' + esc(parts.url) + "</a>";
+        if (parts.tail) out += esc(parts.tail);
+      }
+      last = re.lastIndex;
+    }
+    if (last < src.length) out += esc(src.slice(last));
+    return out;
+  }
+
+  function updateAnnPreview() {
+    $("annPreview").innerHTML = renderAnn($("ann").value);
   }
 
   function esc(s) {
@@ -173,7 +225,8 @@
   $("loginBtn").onclick = login;
   $("pw").addEventListener("keydown", (e) => { if (e.key === "Enter") login(); });
   $("saveAnn").onclick = () => saveAnn($("ann").value);
-  $("clearAnn").onclick = () => { $("ann").value = ""; saveAnn(""); };
+  $("clearAnn").onclick = () => { $("ann").value = ""; updateAnnPreview(); saveAnn(""); };
+  $("ann").addEventListener("input", updateAnnPreview);
   $("refreshMsgs").onclick = loadMessages;
 
   // 若有 token 自动尝试加载
