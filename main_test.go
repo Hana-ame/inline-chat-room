@@ -23,7 +23,6 @@ func setupTest(t *testing.T) {
 	dbPath = filepath.Join(runtimeDir, "chat.db")
 	appHost = "https://inline-chat.example.com"
 	uploadURL = "https://upload.example.com/api/upload"
-	trustProxy = false
 	adminPassword = "testpass123"
 	adminSecret = []byte("0123456789abcdef0123456789abcdef")
 	ipHashSalt = []byte("test-ip-salt-0123456789abcdef")

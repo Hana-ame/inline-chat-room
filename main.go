@@ -55,7 +55,6 @@ var (
 	appHost       string
 	uploadURL     string
 	corsOrigin    = "*"
-	trustProxy    bool
 	runtimeDir    = "./runtime"
 	dbPath        = filepath.Join(runtimeDir, "chat.db")
 	db            *sql.DB
@@ -342,9 +341,6 @@ func initEnvironment() {
 		corsOrigin = v
 	}
 
-	tp := strings.TrimSpace(os.Getenv("TRUST_PROXY"))
-	trustProxy = strings.EqualFold(tp, "true") || tp == "1"
-
 	if err := os.MkdirAll(runtimeDir, 0755); err != nil {
 		log.Fatal("Failed to create runtime directory:", err)
 	}
@@ -486,15 +482,13 @@ func warmupRingBuffer() {
 // --- 工具函数 ---
 
 func getClientIP(r *http.Request) string {
-	if trustProxy {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			if first := strings.TrimSpace(strings.Split(xff, ",")[0]); first != "" {
-				return first
-			}
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if first := strings.TrimSpace(strings.Split(xff, ",")[0]); first != "" {
+			return first
 		}
-		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-			return xri
-		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		return xri
 	}
 	ip, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {

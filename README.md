@@ -17,5 +17,4 @@
 | `ADMIN_PASSWORD` | 后台管理密码；**留空则禁用后台接口** | 空（禁用） |
 | `IP_HASH_SALT` | IP 匿名哈希的 HMAC 密钥；建议固定配置 | 启动时随机生成 |
 | `UPLOAD_URL` | 可选图床上传地址（raw body PUT）；留空则隐藏图片上传功能 | 空（关闭） |
-| `TRUST_PROXY` | 是否信任 `X-Forwarded-For` / `X-Real-IP`（位于反向代理后设为 `true`） | `false` |
 | `CORS_ORIGIN` | `Access-Control-Allow-Origin` 响应头 | `*` |
