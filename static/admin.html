@@ -27,7 +27,6 @@
          display: flex; gap: 10px; align-items: flex-start; }
   .msg .m-body { flex: 1; word-break: break-all; }
   .msg .m-meta { color: #888; font-size: 12px; margin-top: 2px; }
-  .msg img { max-width: 120px; max-height: 90px; border-radius: 4px; }
   .msg .m-del { flex: none; }
   .hint { color: #888; font-size: 12px; margin-top: 6px; }
   .hidden { display: none; }
@@ -47,7 +46,6 @@
 
   <div id="banner" class="banner hidden"></div>
 
-  <!-- 登录 -->
   <div id="loginCard" class="card">
     <h2>管理员登录</h2>
     <input type="password" id="pw" placeholder="管理密码" autocomplete="current-password">
@@ -55,7 +53,6 @@
     <div id="err"></div>
   </div>
 
-  <!-- 管理面板 -->
   <div id="panel" class="hidden">
     <div class="card">
       <h2>悬浮公告（窗口顶部 + 角标红点）</h2>
@@ -82,6 +79,7 @@
 
 <script>
 (function () {
+  "use strict";
   const $ = (id) => document.getElementById(id);
   let token = localStorage.getItem("icr_admin_token") || "";
 
@@ -100,6 +98,8 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ password: pw }),
       });
+      if (r.status === 403) { showErr("后台管理未启用（未设置 ADMIN_PASSWORD）"); return; }
+      if (r.status === 429) { showErr("尝试过于频繁，请稍后再试"); return; }
       if (!r.ok) { showErr("密码错误"); return; }
       const d = await r.json();
       token = d.token;
@@ -114,7 +114,12 @@
       const r = await fetch("/api/admin/announcement", {
         headers: { "Authorization": "Bearer " + token },
       });
-      if (r.status === 401) { showErr("登录已过期，请重新登录"); $("panel").classList.add("hidden"); $("loginCard").classList.remove("hidden"); return; }
+      if (r.status === 401 || r.status === 403) {
+        showErr(r.status === 403 ? "后台管理未启用" : "登录已过期，请重新登录");
+        $("panel").classList.add("hidden");
+        $("loginCard").classList.remove("hidden");
+        return;
+      }
       if (!r.ok) throw new Error("HTTP " + r.status);
       const d = await r.json();
       $("ann").value = d.text || "";
@@ -141,49 +146,55 @@
     } catch (e) { banner("保存失败：" + e.message); }
   }
 
-  // 公告渲染：与 widget.jsx 的 renderAnnouncement 保持同一套 Markdown 子集
-  // （[显示文字](链接) + 裸 URL + 换行），后台只做预览，不解析 HTML。
-  function splitBareUrl(token) {
-    const stop = token.search(/[，。；：！？、）\]】」』"'…]/);
-    let url = stop >= 0 ? token.slice(0, stop) : token;
-    let tail = stop >= 0 ? token.slice(stop) : "";
+  function splitBareUrl(tok) {
+    const stop = tok.search(/[，。；：！？、）\]】」』"'…]/);
+    let url = stop >= 0 ? tok.slice(0, stop) : tok;
+    let tail = stop >= 0 ? tok.slice(stop) : "";
     const trailing = url.match(/[.,;:!?]+$/);
     if (trailing) {
       tail = trailing[0] + tail;
       url = url.slice(0, -trailing[0].length);
     }
-    return { url: url, tail: tail };
-  }
-
-  function renderAnn(text) {
-    if (!text) return '<span class="hint">（空公告，前台不显示）</span>';
-    const src = String(text);
-    let out = "", last = 0, m;
-    const re = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s]+|\r?\n/g;
-    while ((m = re.exec(src)) !== null) {
-      if (m.index > last) out += esc(src.slice(last, m.index));
-      if (m[0] === "\n" || m[0] === "\r\n") {
-        out += "<br>";
-      } else if (m[1] !== undefined) {
-        out += '<a href="' + esc(m[2]) + '" target="_blank" rel="noopener noreferrer">' + esc(m[1]) + "</a>";
-      } else {
-        const parts = splitBareUrl(m[0]);
-        out += '<a href="' + esc(parts.url) + '" target="_blank" rel="noopener noreferrer">' + esc(parts.url) + "</a>";
-        if (parts.tail) out += esc(parts.tail);
-      }
-      last = re.lastIndex;
-    }
-    if (last < src.length) out += esc(src.slice(last));
-    return out;
+    return { url, tail };
   }
 
   function updateAnnPreview() {
-    $("annPreview").innerHTML = renderAnn($("ann").value);
-  }
-
-  function esc(s) {
-    return String(s == null ? "" : s).replace(/[&<>"']/g, (c) =>
-      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    const el = $("annPreview");
+    el.textContent = "";
+    const src = String($("ann").value || "");
+    if (!src) {
+      const span = document.createElement("span");
+      span.className = "hint";
+      span.textContent = "（空公告，前台不显示）";
+      el.appendChild(span);
+      return;
+    }
+    const re = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s]+|\r?\n/g;
+    let last = 0, m;
+    while ((m = re.exec(src)) !== null) {
+      if (m.index > last) el.appendChild(document.createTextNode(src.slice(last, m.index)));
+      if (m[0] === "\n" || m[0] === "\r\n") {
+        el.appendChild(document.createElement("br"));
+      } else if (m[1] !== undefined) {
+        const a = document.createElement("a");
+        a.href = m[2];
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.textContent = m[1];
+        el.appendChild(a);
+      } else {
+        const parts = splitBareUrl(m[0]);
+        const a = document.createElement("a");
+        a.href = parts.url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.textContent = parts.url;
+        el.appendChild(a);
+        if (parts.tail) el.appendChild(document.createTextNode(parts.tail));
+      }
+      last = re.lastIndex;
+    }
+    if (last < src.length) el.appendChild(document.createTextNode(src.slice(last)));
   }
 
   async function loadMessages() {
@@ -194,30 +205,52 @@
       if (!r.ok) throw new Error("HTTP " + r.status);
       const msgs = await r.json();
       const list = $("msgList");
-      list.innerHTML = "";
-      if (!msgs.length) { list.innerHTML = '<div class="hint">暂无消息</div>'; return; }
+      list.textContent = "";
+      if (!msgs.length) {
+        const empty = document.createElement("div");
+        empty.className = "hint";
+        empty.textContent = "暂无消息";
+        list.appendChild(empty);
+        return;
+      }
       msgs.forEach((m) => {
-        const isImg = /^https?:\/\/\S+\.(png|jpe?g|gif|webp|bmp|avif)(\?\S*)?$/i.test(m.content || "");
         const div = document.createElement("div");
         div.className = "msg";
-        div.innerHTML =
-          (isImg ? '<img src="' + esc(m.content) + '">' : "") +
-          '<div class="m-body">' +
-            (isImg ? '<a href="' + esc(m.content) + '" target="_blank">' + esc(m.content) + '</a>' : esc(m.content)) +
-            '<div class="m-meta">#' + m.id + " · " + esc(m.username) + " · ip " + esc(m.ip) +
-            " · " + esc(m.ua || "").slice(0, 40) + " · " + new Date(m.created_at * 1000).toLocaleString() + "</div>" +
-          "</div>" +
-          '<button class="m-del danger" data-id="' + m.id + '">删除</button>';
-        list.appendChild(div);
-      });
-      list.querySelectorAll("button.m-del").forEach((btn) => {
-        btn.onclick = async () => {
-          if (!confirm("确认删除 #" + btn.dataset.id + " ?")) return;
-          await fetch("/api/admin/messages/delete?id=" + btn.dataset.id, {
-            headers: { "Authorization": "Bearer " + token },
-          });
-          loadMessages();
+
+        const body = document.createElement("div");
+        body.className = "m-body";
+
+        const contentEl = document.createElement("div");
+        contentEl.textContent = m.content || "";
+        body.appendChild(contentEl);
+
+        const meta = document.createElement("div");
+        meta.className = "m-meta";
+        meta.textContent =
+          "#" + m.id + " · " + (m.username || "") + " · ip " + (m.ip || "") +
+          " · " + (m.ua || "").slice(0, 40) + " · " + new Date(m.created_at * 1000).toLocaleString();
+        body.appendChild(meta);
+
+        const delBtn = document.createElement("button");
+        delBtn.className = "m-del danger";
+        delBtn.textContent = "删除";
+        delBtn.onclick = async () => {
+          if (!confirm("确认删除 #" + m.id + " ?")) return;
+          try {
+            const dr = await fetch("/api/admin/messages?id=" + encodeURIComponent(m.id), {
+              method: "DELETE",
+              headers: { "Authorization": "Bearer " + token },
+            });
+            if (!dr.ok) throw new Error("HTTP " + dr.status);
+            loadMessages();
+          } catch (err) {
+            banner("删除失败：" + err.message);
+          }
         };
+
+        div.appendChild(body);
+        div.appendChild(delBtn);
+        list.appendChild(div);
       });
     } catch (e) { banner("加载消息失败：" + e.message); }
   }
@@ -229,12 +262,11 @@
   $("ann").addEventListener("input", updateAnnPreview);
   $("refreshMsgs").onclick = loadMessages;
 
-  // 若有 token 自动尝试加载
   if (token) loadPanel();
 })();
 </script>
 
-<!-- 聊天悬浮球：后台页也加载 widget -->
-<script src="https://inline-chat.moonchan.xyz/loader.js"></script>
+<!-- 使用相对路径加载当前服务的悬浮球，避免硬编码生产域名 -->
+<script src="/loader.js"></script>
 </body>
 </html>

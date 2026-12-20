@@ -1,6 +1,7 @@
 *.db
+*.db-shm
+*.db-wal
 *.tar.gz
-
-runtime 
-
-chat.dbnode_modules/
+runtime/
+chat.db
+node_modules/

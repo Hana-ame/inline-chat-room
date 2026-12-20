@@ -1,764 +1,844 @@
-const SERVER_URL = "__API_HOST__";
-const UPLOAD_URL = "https://upload.moonchan.xyz/api/upload"; // 图床上传（raw body PUT，见 KB moonchan-upload-api）
+(function () {
+  "use strict";
+  if (document.getElementById("inline-chat-widget-host")) return;
 
-// 【修改】添加 useMemo
-const {
-  useState,
-  useEffect,
-  useRef,
-  useMemo
-} = React;
+  const SERVER_URL = "__API_HOST__";
+  const RAW_UPLOAD_URL = "__UPLOAD_URL__";
+  const UPLOAD_URL =
+    RAW_UPLOAD_URL && RAW_UPLOAD_URL !== "__UPLOAD_URL__" ? RAW_UPLOAD_URL : "";
 
-// UUID 生成器
-const generateUUID = () => {
-  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function (c) {
-    var r = Math.random() * 16 | 0,
-      v = c == "x" ? r : r & 0x3 | 0x8;
-    return v.toString(16);
-  });
-};
-
-// 公告渲染：Markdown 子集（不解析 HTML，避免把后台内容当 HTML 注入）。
-//   1. `[显示文字](https://链接)` —— 显示文字与链接地址分开设置（主用途）；
-//   2. 裸 `https://...`            —— 兼容旧公告，自动转可点链接；
-//   3. 换行                        —— 保留（公告是多行文本）。
-// 只放行 http(s) 协议；其余字符一律按纯文本渲染（React 自动转义）。
-const ANNOUNCE_LINK_STYLE = {
-  color: "#c2410c",
-  textDecoration: "underline",
-  wordBreak: "break-all"
-};
-
-// 裸 URL 后面常直接跟中文标点/文字（"…/x?y=1，见群"）：URL 内不会出现这些字符，
-// 从第一个中文标点处截断，再把末尾的 ASCII 标点也剥回文本。
-const ANNOUNCE_URL_STOP = /[，。；：！？、）\]】」』"'…]/;
-const ANNOUNCE_TRAILING_PUNCT = /[.,;:!?]+$/;
-const splitAnnounceBareUrl = token => {
-  const stop = token.search(ANNOUNCE_URL_STOP);
-  let url = stop >= 0 ? token.slice(0, stop) : token;
-  let tail = stop >= 0 ? token.slice(stop) : "";
-  const trailing = url.match(ANNOUNCE_TRAILING_PUNCT);
-  if (trailing) {
-    tail = trailing[0] + tail;
-    url = url.slice(0, -trailing[0].length);
+  let UPLOAD_ORIGIN = "";
+  if (UPLOAD_URL) {
+    try {
+      UPLOAD_ORIGIN = new URL(UPLOAD_URL).origin;
+    } catch (_) {
+      UPLOAD_ORIGIN = "";
+    }
   }
-  return {
-    url,
-    tail
-  };
-};
-const renderAnnouncement = text => {
-  if (!text) return null;
-  const src = String(text);
-  const nodes = [];
-  // 顺序很重要：先匹配 Markdown 链接，再裸 URL，最后换行
-  const re = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s]+|\r?\n/g;
-  let last = 0;
-  let key = 0;
-  let m;
-  while ((m = re.exec(src)) !== null) {
-    if (m.index > last) {
-      nodes.push(/*#__PURE__*/React.createElement("span", {
-        key: key++
-      }, src.slice(last, m.index)));
-    }
-    if (m[0] === "\n" || m[0] === "\r\n") {
-      nodes.push(/*#__PURE__*/React.createElement("br", {
-        key: key++
-      }));
-    } else if (m[1] !== undefined) {
-      // [显示文字](链接)
-      nodes.push(/*#__PURE__*/React.createElement("a", {
-        key: key++,
-        href: m[2],
-        target: "_blank",
-        rel: "noopener noreferrer",
-        style: ANNOUNCE_LINK_STYLE
-      }, m[1]));
-    } else {
-      // 裸 URL：剥掉粘连的中文/ASCII 标点，标点仍按文本显示
-      const {
-        url,
-        tail
-      } = splitAnnounceBareUrl(m[0]);
-      nodes.push(/*#__PURE__*/React.createElement("a", {
-        key: key++,
-        href: url,
-        target: "_blank",
-        rel: "noopener noreferrer",
-        style: ANNOUNCE_LINK_STYLE
-      }, url));
-      if (tail) nodes.push(/*#__PURE__*/React.createElement("span", {
-        key: key++
-      }, tail));
-    }
-    last = re.lastIndex;
-  }
-  if (last < src.length) nodes.push(/*#__PURE__*/React.createElement("span", {
-    key: key++
-  }, src.slice(last)));
-  return nodes;
-};
 
-// =============================================================================
-// 1. 样式定义
-// =============================================================================
-const styles = {
-  reset: {
-    boxSizing: "border-box",
-    lineHeight: "1.5",
-    fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
-    fontSize: "14px",
-    color: "#333",
-    textAlign: "left"
-  },
-  ball: {
-    position: "fixed",
-    width: "48px",
-    height: "48px",
-    borderRadius: "50%",
-    backgroundColor: "#007bff",
-    color: "white",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    cursor: "pointer",
-    zIndex: 2147483647,
-    boxShadow: "0 4px 10px rgba(0,0,0,0.3)",
-    userSelect: "none",
-    touchAction: "none",
-    transition: "opacity 0.2s, transform 0.1s"
-  },
-  windowPC: {
-    position: "fixed",
-    width: "350px",
-    height: "500px",
-    backgroundColor: "white",
-    borderRadius: "12px",
-    boxShadow: "0 5px 25px rgba(0,0,0,0.2)",
-    zIndex: 2147483646,
-    display: "flex",
-    flexDirection: "column",
-    overflow: "hidden",
-    border: "1px solid #ddd"
-  },
-  windowMobile: {
-    position: "fixed",
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
-    backgroundColor: "white",
-    zIndex: 2147483646,
-    display: "flex",
-    flexDirection: "column"
-  },
-  header: {
-    padding: "10px 15px",
-    borderBottom: "1px solid #eee",
-    display: "flex",
-    justifyContent: "space-between",
-    alignItems: "center",
-    backgroundColor: "#f8f9fa",
-    minHeight: "46px"
-  },
-  title: {
-    fontWeight: "bold",
-    fontSize: "15px",
-    color: "#333",
-    margin: 0
-  },
-  // 【新增】头部右侧按钮组容器
-  headerRight: {
-    display: "flex",
-    alignItems: "center",
-    gap: "15px" // 按钮之间的间距
-  },
-  iconBtn: {
-    cursor: "pointer",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    color: "#666",
-    fontSize: "18px",
-    transition: "color 0.2s"
-  },
-  chatArea: {
-    flex: 1,
-    overflowY: "auto",
-    padding: "15px",
-    display: "flex",
-    flexDirection: "column",
-    gap: "10px",
-    scrollBehavior: "smooth",
-    backgroundColor: "#fff"
-  },
-  inputArea: {
-    padding: "10px",
-    borderTop: "1px solid #eee",
-    display: "flex",
-    gap: "8px",
-    backgroundColor: "#fff",
-    alignItems: "center"
-  },
-  inputReset: {
-    flex: 1,
-    padding: "10px 15px",
-    border: "1px solid #eee",
-    borderRadius: "20px",
-    outline: "none",
-    background: "#fff",
-    color: "#333",
-    fontSize: "14px",
-    margin: 0,
-    boxShadow: "none",
-    appearance: "none"
-  },
-  btnReset: {
-    padding: "0 20px",
-    height: "38px",
-    border: "none",
-    borderRadius: "20px",
-    fontWeight: "bold",
-    fontSize: "14px",
-    margin: 0,
-    cursor: "pointer",
-    boxShadow: "none"
-  },
-  msgBubble: {
-    padding: "10px 14px",
-    borderRadius: "12px",
-    maxWidth: "85%",
-    wordBreak: "break-word",
-    position: "relative",
-    fontSize: "14px",
-    lineHeight: "1.4"
-  },
-  myMsg: {
-    alignSelf: "flex-end",
-    backgroundColor: "#007bff",
-    color: "white"
-  },
-  otherMsg: {
-    alignSelf: "flex-start",
-    backgroundColor: "#f1f0f0",
-    color: "black"
-  },
-  loginContainer: {
-    height: "100%",
-    display: "flex",
-    flexDirection: "column",
-    justifyContent: "center",
-    alignItems: "center",
-    gap: "20px",
-    padding: "20px"
-  },
-  usernameDisplay: {
-    fontSize: "11px",
-    color: "#666",
-    marginBottom: "2px",
-    marginLeft: "4px",
-    cursor: "help"
-  }
-};
+  const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|avif)(\?\S*)?$/i;
+  const ANNOUNCE_URL_STOP = /[，。；：！？、）\]】」』"'…]/;
+  const ANNOUNCE_TRAILING_PUNCT = /[.,;:!?]+$/;
 
-// =============================================================================
-// 2. 组件定义
-// =============================================================================
-
-const LoginScreen = ({
-  onLogin,
-  currentName
-}) => {
-  // 如果之前有名字，就用之前的，否则为空
-  const [name, setName] = useState(currentName || "");
-  const inputRef = useRef(null);
-  useEffect(() => {
-    if (inputRef.current) inputRef.current.focus();
-  }, []);
-
-  // 【修改】生成随机后缀的默认名称 (例如: 动漫高手a1b2)
-  const randomDefaultName = useMemo(() => {
-    const suffix = Math.random().toString(36).substring(2, 6);
-    return `动漫高手${suffix}`;
-  }, []);
-  const handleSubmit = () => {
-    // 【修改】如果输入为空，使用带有随机后缀的名称
-    const finalName = name.trim() === "" ? randomDefaultName : name;
-    onLogin(finalName);
-  };
-  return /*#__PURE__*/React.createElement("div", {
-    style: {
-      ...styles.loginContainer,
-      ...styles.reset
+  const generateUUID = () => {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return crypto.randomUUID();
     }
-  }, /*#__PURE__*/React.createElement("h3", {
-    style: {
-      margin: 0,
-      fontSize: "18px"
-    }
-  }, "\uD83D\uDC4B \u6B22\u8FCE"), /*#__PURE__*/React.createElement("p", {
-    style: {
-      margin: 0,
-      color: "#666",
-      fontSize: "13px"
-    }
-  }, "\u8BF7\u8F93\u5165\u6635\u79F0"), /*#__PURE__*/React.createElement("input", {
-    ref: inputRef,
-    type: "text"
-    // 【修改】placeholder 显示生成的随机名
-    ,
-    placeholder: randomDefaultName,
-    value: name,
-    onChange: e => setName(e.target.value),
-    onKeyDown: e => e.key === "Enter" && handleSubmit(),
-    style: {
-      ...styles.inputReset,
-      border: "1px solid #ccc",
-      width: "80%",
-      flex: "none",
-      textAlign: "center"
-    }
-  }), /*#__PURE__*/React.createElement("button", {
-    onClick: handleSubmit,
-    style: {
-      ...styles.btnReset,
-      backgroundColor: "#007bff",
-      color: "white"
-    }
-  }, "\u5F00\u59CB\u804A\u5929"));
-};
-const MessageList = ({
-  messages,
-  currentSessionID,
-  isMobile,
-  onLoadHistory,
-  loadingHistory
-}) => {
-  const endRef = useRef(null);
-  const handleScroll = e => {
-    if (e.target.scrollTop === 0) onLoadHistory(e.target);
-  };
-  return /*#__PURE__*/React.createElement("div", {
-    style: {
-      ...styles.chatArea,
-      ...styles.reset
-    },
-    onScroll: handleScroll
-  }, loadingHistory && /*#__PURE__*/React.createElement("div", {
-    style: {
-      textAlign: "center",
-      fontSize: "12px",
-      color: "#999"
-    }
-  }, "\u52A0\u8F7D\u5386\u53F2..."), messages.map(m => {
-    const isMe = m.session_id === currentSessionID;
-    const infoText = `ID: ${m.ip_hash}\nUA: ${m.ua}\nRef: ${m.referer}`;
-    // 图片消息：content 以 http 开头且命中图片扩展名（upload.moonchan.xyz 返回的 url）
-    const isImage = typeof m.content === "string" && /^https?:\/\/\S+\.(png|jpe?g|gif|webp|bmp|avif)(\?\S*)?$/i.test(m.content);
-    return /*#__PURE__*/React.createElement("div", {
-      key: m.id,
-      style: {
-        display: "flex",
-        flexDirection: "column",
-        alignItems: isMe ? "flex-end" : "flex-start"
-      }
-    }, !isMe && /*#__PURE__*/React.createElement("div", {
-      style: {
-        marginLeft: "4px"
-      },
-      title: infoText
-    }, /*#__PURE__*/React.createElement("span", {
-      style: styles.usernameDisplay
-    }, m.username)), /*#__PURE__*/React.createElement("div", {
-      style: {
-        ...styles.msgBubble,
-        ...(isMe ? styles.myMsg : styles.otherMsg),
-        ...(isImage ? {
-          padding: "4px"
-        } : {})
-      }
-    }, isImage ? /*#__PURE__*/React.createElement("img", {
-      src: m.content,
-      alt: "",
-      style: {
-        maxWidth: "100%",
-        maxHeight: "220px",
-        borderRadius: "6px",
-        display: "block"
-      },
-      onClick: () => window.open(m.content, "_blank")
-    }) : m.content));
-  }), /*#__PURE__*/React.createElement("div", {
-    ref: endRef,
-    id: "msg-end"
-  }));
-};
-const MessageInput = ({
-  onSend,
-  isSending,
-  onUploadImage,
-  isUploading
-}) => {
-  const [val, setVal] = useState("");
-  const fileRef = useRef(null);
-  const handleSend = () => {
-    if (!val.trim() || isSending) return;
-    onSend(val);
-    setVal("");
-  };
-  const disabled = isSending || !val.trim();
-  const btnBg = disabled ? "#ccc" : "#007bff";
-  const handleFileChange = e => {
-    const file = e.target.files && e.target.files[0];
-    if (file) onUploadImage(file);
-    e.target.value = ""; // 允许重复选同一文件
-  };
-  return /*#__PURE__*/React.createElement("div", {
-    style: {
-      ...styles.inputArea,
-      ...styles.reset
-    }
-  }, /*#__PURE__*/React.createElement("button", {
-    onClick: () => fileRef.current && fileRef.current.click(),
-    disabled: isUploading,
-    title: "\u4E0A\u4F20\u56FE\u7247",
-    style: {
-      ...styles.btnReset,
-      backgroundColor: "#f1f0f0",
-      color: "#333",
-      cursor: isUploading ? "wait" : "pointer",
-      padding: "0 10px",
-      height: "36px",
-      flex: "none"
-    }
-  }, isUploading ? "…" : "🖼"), /*#__PURE__*/React.createElement("input", {
-    ref: fileRef,
-    type: "file",
-    accept: "image/*",
-    style: {
-      display: "none"
-    },
-    onChange: handleFileChange
-  }), /*#__PURE__*/React.createElement("input", {
-    style: styles.inputReset,
-    value: val,
-    onChange: e => setVal(e.target.value),
-    onKeyDown: e => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        handleSend();
-      }
-    },
-    placeholder: "\u8F93\u5165\u6D88\u606F...\uFF08\u53EF Ctrl+V \u8D34\u56FE\uFF09",
-    disabled: isSending
-  }), /*#__PURE__*/React.createElement("button", {
-    onClick: handleSend,
-    disabled: disabled,
-    style: {
-      ...styles.btnReset,
-      backgroundColor: btnBg,
-      color: "white",
-      cursor: disabled ? "not-allowed" : "pointer",
-      transition: "background-color 0.2s"
-    }
-  }, isSending ? "..." : "发送"));
-};
-
-// --- Main App ---
-
-const ChatApp = () => {
-  // UI State
-  const [isOpen, setIsOpen] = useState(false);
-  const [isMobile, setIsMobile] = useState(window.innerWidth <= 768);
-  const [isHovered, setIsHovered] = useState(false);
-
-  // Drag State
-  const [pos, setPos] = useState({
-    x: window.innerWidth - 70,
-    y: window.innerHeight - 100
-  });
-  const [isDragging, setIsDragging] = useState(false);
-  const dragStartRef = useRef({
-    x: 0,
-    y: 0
-  });
-  const initialPosRef = useRef({
-    x: 0,
-    y: 0
-  });
-  const hasMovedRef = useRef(false);
-  const lastClickTimeRef = useRef(0);
-
-  // Chat Data State
-  // 【免注册直接开聊】保持原样：输入一个昵称就开始聊（无注册/无鉴权）。
-  // 已有昵称则直接进入聊天；无则显示登录屏（LoginScreen）让用户输入。
-  const [username, setUsername] = useState(localStorage.getItem("chat_username") || "");
-  const [isLoggedIn, setIsLoggedIn] = useState(!!localStorage.getItem("chat_username"));
-  const [sessionID, setSessionID] = useState("");
-  const [messages, setMessages] = useState([]);
-  const [loadingHistory, setLoadingHistory] = useState(false);
-  const [isSending, setIsSending] = useState(false);
-  const poller = useRef(null);
-
-  // 【公告】窗口悬浮顶置 + 角标红点
-  const [announcement, setAnnouncement] = useState("");
-  const [annUpdatedAt, setAnnUpdatedAt] = useState(0);
-  const [annSeen, setAnnSeen] = useState(parseInt(localStorage.getItem("chat_ann_seen") || "0", 10));
-  const [annClosed, setAnnClosed] = useState(false);
-
-  // 拉取公告：updated_at 比本地已读新则亮红点
-  useEffect(() => {
-    fetch(`${SERVER_URL}/api/announcement`).then(r => r.json()).then(d => {
-      setAnnouncement(d.text || "");
-      setAnnUpdatedAt(d.updated_at || 0);
-    }).catch(() => {});
-  }, []);
-
-  // 打开窗口即视为已读（清除红点）
-  useEffect(() => {
-    if (isOpen && annUpdatedAt > annSeen) {
-      localStorage.setItem("chat_ann_seen", String(annUpdatedAt));
-      setAnnSeen(annUpdatedAt);
-    }
-  }, [isOpen, annUpdatedAt]);
-  const annVisible = !!announcement && !annClosed;
-  const annUnread = annUpdatedAt > annSeen;
-
-  // Init Session
-  useEffect(() => {
-    let sid = localStorage.getItem("chat_session_id");
-    if (!sid) {
-      sid = generateUUID();
-      localStorage.setItem("chat_session_id", sid);
-    }
-    setSessionID(sid);
-  }, []);
-
-  // Init Mobile Check
-  useEffect(() => {
-    const checkMobile = () => {
-      setIsMobile(window.innerWidth <= 768);
-      setPos(p => ({
-        x: Math.min(p.x, window.innerWidth - 50),
-        y: Math.min(p.y, window.innerHeight - 50)
-      }));
-    };
-    window.addEventListener("resize", checkMobile);
-    return () => window.removeEventListener("resize", checkMobile);
-  }, []);
-
-  // Drag Logic
-  const handleDragStart = e => {
-    const clientX = e.touches ? e.touches[0].clientX : e.clientX;
-    const clientY = e.touches ? e.touches[0].clientY : e.clientY;
-    setIsDragging(true);
-    hasMovedRef.current = false;
-    dragStartRef.current = {
-      x: clientX,
-      y: clientY
-    };
-    initialPosRef.current = {
-      ...pos
-    };
-    setIsHovered(true);
-  };
-  const handleDragMove = e => {
-    if (!isDragging) return;
-    if (e.cancelable && e.type === "touchmove") {
-      e.preventDefault();
-    }
-    const clientX = e.touches ? e.touches[0].clientX : e.clientX;
-    const clientY = e.touches ? e.touches[0].clientY : e.clientY;
-    const dx = clientX - dragStartRef.current.x;
-    const dy = clientY - dragStartRef.current.y;
-    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
-      hasMovedRef.current = true;
-    }
-    const ballSize = 48;
-    const newX = initialPosRef.current.x + dx;
-    const newY = initialPosRef.current.y + dy;
-    const maxX = window.innerWidth - ballSize;
-    const maxY = window.innerHeight - ballSize;
-    setPos({
-      x: Math.max(0, Math.min(newX, maxX)),
-      y: Math.max(0, Math.min(newY, maxY))
+    return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+      const r = (Math.random() * 16) | 0;
+      return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
     });
   };
-  const handleDragEnd = () => {
-    setIsDragging(false);
-    setIsHovered(false);
-    if (!hasMovedRef.current) {
-      const now = Date.now();
-      if (now - lastClickTimeRef.current < 500) return;
-      lastClickTimeRef.current = now;
-      setIsOpen(prev => !prev);
+
+  // 仅信任已配置图床域名的图片链接，避免任意外链跟踪像素泄露用户 IP/UA
+  const isTrustedImageUrl = (content) => {
+    if (!UPLOAD_ORIGIN || typeof content !== "string") return false;
+    if (!/^https?:\/\/\S+$/i.test(content) || !IMAGE_EXT_RE.test(content)) {
+      return false;
+    }
+    try {
+      return new URL(content).origin === UPLOAD_ORIGIN;
+    } catch (_) {
+      return false;
     }
   };
-  useEffect(() => {
-    if (isDragging) {
-      window.addEventListener("mousemove", handleDragMove);
-      window.addEventListener("mouseup", handleDragEnd);
-      window.addEventListener("touchmove", handleDragMove, {
-        passive: false
-      });
-      window.addEventListener("touchend", handleDragEnd);
-    }
-    return () => {
-      window.removeEventListener("mousemove", handleDragMove);
-      window.removeEventListener("mouseup", handleDragEnd);
-      window.removeEventListener("touchmove", handleDragMove);
-      window.removeEventListener("touchend", handleDragEnd);
-    };
-  }, [isDragging]);
 
-  // Chat Logic
-  const loadData = async params => {
+  const splitAnnounceBareUrl = (token) => {
+    const stop = token.search(ANNOUNCE_URL_STOP);
+    let url = stop >= 0 ? token.slice(0, stop) : token;
+    let tail = stop >= 0 ? token.slice(stop) : "";
+    const trailing = url.match(ANNOUNCE_TRAILING_PUNCT);
+    if (trailing) {
+      tail = trailing[0] + tail;
+      url = url.slice(0, -trailing[0].length);
+    }
+    return { url, tail };
+  };
+
+  const renderAnnouncementNodes = (container, text) => {
+    container.textContent = "";
+    if (!text) return;
+    const src = String(text);
+    const re = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s]+|\r?\n/g;
+    let last = 0;
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      if (m.index > last) {
+        container.appendChild(document.createTextNode(src.slice(last, m.index)));
+      }
+      if (m[0] === "\n" || m[0] === "\r\n") {
+        container.appendChild(document.createElement("br"));
+      } else if (m[1] !== undefined) {
+        const a = document.createElement("a");
+        a.href = m[2];
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.textContent = m[1];
+        container.appendChild(a);
+      } else {
+        const { url, tail } = splitAnnounceBareUrl(m[0]);
+        const a = document.createElement("a");
+        a.href = url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.textContent = url;
+        container.appendChild(a);
+        if (tail) container.appendChild(document.createTextNode(tail));
+      }
+      last = re.lastIndex;
+    }
+    if (last < src.length) {
+      container.appendChild(document.createTextNode(src.slice(last)));
+    }
+  };
+
+  // --- 状态 ---
+  let sessionID = localStorage.getItem("chat_session_id");
+  if (!sessionID) {
+    sessionID = generateUUID();
+    localStorage.setItem("chat_session_id", sessionID);
+  }
+
+  let username = localStorage.getItem("chat_username") || "";
+  let isLoggedIn = !!username;
+  let isOpen = false;
+  let isSending = false;
+  let loadingHistory = false;
+  let hasMoreHistory = true;
+  let messages = [];
+  const messageIds = new Set();
+  let lastId = 0;
+  let pollAbort = null;
+
+  let announcement = "";
+  let annUpdatedAt = 0;
+  let annSeen = parseInt(localStorage.getItem("chat_ann_seen") || "0", 10);
+  let annClosed = false;
+
+  const ballSize = 48;
+  let pos = {
+    x: Math.max(0, window.innerWidth - 70),
+    y: Math.max(0, window.innerHeight - 100),
+  };
+
+  const randomDefaultName = "动漫高手" + Math.random().toString(36).substring(2, 6);
+
+  // --- Shadow DOM 挂载 ---
+  const host = document.createElement("div");
+  host.id = "inline-chat-widget-host";
+  const shadow = host.attachShadow({ mode: "open" });
+
+  const style = document.createElement("style");
+  style.textContent = `
+    :host {
+      all: initial;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      font-size: 14px;
+      color: #333;
+      line-height: 1.5;
+    }
+    * { box-sizing: border-box; }
+    .hidden { display: none !important; }
+    .ball {
+      position: fixed;
+      width: 48px;
+      height: 48px;
+      border-radius: 50%;
+      background: #007bff;
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      z-index: 2147483647;
+      box-shadow: 0 4px 10px rgba(0,0,0,0.3);
+      user-select: none;
+      touch-action: none;
+      opacity: 0.65;
+      transition: opacity 0.2s, transform 0.1s;
+    }
+    .ball:hover, .ball.active { opacity: 1; }
+    .ball.dragging { opacity: 1; transform: scale(1.08); cursor: grabbing; }
+    .badge {
+      position: absolute;
+      top: 2px;
+      right: 2px;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: #e5484d;
+      border: 2px solid #fff;
+    }
+    .win {
+      position: fixed;
+      width: 350px;
+      height: 500px;
+      background: #fff;
+      border-radius: 12px;
+      box-shadow: 0 5px 25px rgba(0,0,0,0.2);
+      z-index: 2147483646;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      border: 1px solid #ddd;
+      text-align: left;
+    }
+    .win.mobile {
+      top: 0 !important;
+      left: 0 !important;
+      right: 0;
+      bottom: 0;
+      width: auto;
+      height: auto;
+      border-radius: 0;
+      border: none;
+    }
+    .header {
+      padding: 10px 15px;
+      border-bottom: 1px solid #eee;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: #f8f9fa;
+      min-height: 46px;
+    }
+    .title { font-weight: bold; font-size: 15px; color: #333; margin: 0; }
+    .header-right { display: flex; align-items: center; gap: 14px; }
+    .icon-btn {
+      background: none;
+      border: none;
+      padding: 0;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #666;
+    }
+    .icon-btn:hover { color: #111; }
+    .ann {
+      padding: 8px 12px;
+      background: #fff7ed;
+      border-bottom: 1px solid #fed7aa;
+      color: #9a3412;
+      font-size: 13px;
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+    }
+    .ann-text { flex: 1; word-break: break-word; }
+    .ann-text a { color: #c2410c; text-decoration: underline; word-break: break-all; }
+    .ann-close {
+      background: none;
+      border: none;
+      cursor: pointer;
+      font-size: 15px;
+      color: #9a3412;
+      line-height: 1;
+      padding: 0 2px;
+    }
+    .login {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      gap: 16px;
+      padding: 20px;
+    }
+    .login h3 { margin: 0; font-size: 18px; }
+    .login p { margin: 0; color: #666; font-size: 13px; }
+    .chat-area {
+      flex: 1;
+      overflow-y: auto;
+      padding: 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      background: #fff;
+    }
+    .history-tip { text-align: center; font-size: 12px; color: #999; }
+    .msg-row { display: flex; flex-direction: column; align-items: flex-start; }
+    .msg-row.me { align-items: flex-end; }
+    .username {
+      font-size: 11px;
+      color: #666;
+      margin: 0 0 2px 4px;
+      cursor: help;
+    }
+    .bubble {
+      padding: 10px 14px;
+      border-radius: 12px;
+      max-width: 85%;
+      word-break: break-word;
+      white-space: pre-wrap;
+      font-size: 14px;
+      line-height: 1.4;
+      background: #f1f0f0;
+      color: #111;
+    }
+    .msg-row.me .bubble { background: #007bff; color: #fff; }
+    .bubble.img-bubble { padding: 4px; }
+    .bubble img {
+      max-width: 100%;
+      max-height: 220px;
+      border-radius: 6px;
+      display: block;
+      cursor: pointer;
+    }
+    .input-bar {
+      padding: 10px;
+      border-top: 1px solid #eee;
+      display: flex;
+      gap: 8px;
+      background: #fff;
+      align-items: center;
+    }
+    .text-input {
+      flex: 1;
+      padding: 10px 14px;
+      border: 1px solid #ddd;
+      border-radius: 20px;
+      outline: none;
+      background: #fff;
+      color: #333;
+      font-size: 14px;
+      min-width: 0;
+    }
+    .text-input:focus { border-color: #007bff; }
+    .btn {
+      padding: 0 18px;
+      height: 38px;
+      border: none;
+      border-radius: 20px;
+      font-weight: bold;
+      font-size: 14px;
+      cursor: pointer;
+      background: #007bff;
+      color: #fff;
+      flex: none;
+    }
+    .btn:disabled { background: #ccc; cursor: not-allowed; }
+    .btn-upload {
+      background: #f1f0f0;
+      color: #333;
+      padding: 0 10px;
+      height: 36px;
+    }
+  `;
+  shadow.appendChild(style);
+
+  // --- DOM 构建 ---
+  const winEl = document.createElement("div");
+  winEl.className = "win hidden";
+
+  // Header
+  const headerEl = document.createElement("div");
+  headerEl.className = "header";
+  const titleEl = document.createElement("span");
+  titleEl.className = "title";
+  titleEl.textContent = "群聊";
+  const headerRight = document.createElement("div");
+  headerRight.className = "header-right";
+
+  const settingsBtn = document.createElement("button");
+  settingsBtn.className = "icon-btn";
+  settingsBtn.title = "修改昵称";
+  settingsBtn.innerHTML =
+    '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>';
+
+  const closeBtn = document.createElement("button");
+  closeBtn.className = "icon-btn";
+  closeBtn.title = "关闭";
+  closeBtn.innerHTML =
+    '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>';
+
+  headerRight.appendChild(settingsBtn);
+  headerRight.appendChild(closeBtn);
+  headerEl.appendChild(titleEl);
+  headerEl.appendChild(headerRight);
+  winEl.appendChild(headerEl);
+
+  // Announcement bar
+  const annEl = document.createElement("div");
+  annEl.className = "ann hidden";
+  const annTextEl = document.createElement("span");
+  annTextEl.className = "ann-text";
+  const annCloseBtn = document.createElement("button");
+  annCloseBtn.className = "ann-close";
+  annCloseBtn.title = "关闭公告";
+  annCloseBtn.textContent = "×";
+  annEl.appendChild(annTextEl);
+  annEl.appendChild(annCloseBtn);
+  winEl.appendChild(annEl);
+
+  // Login Screen
+  const loginEl = document.createElement("div");
+  loginEl.className = "login hidden";
+  const loginH3 = document.createElement("h3");
+  loginH3.textContent = "👋 欢迎";
+  const loginP = document.createElement("p");
+  loginP.textContent = "请输入昵称";
+  const nameInput = document.createElement("input");
+  nameInput.type = "text";
+  nameInput.className = "text-input";
+  nameInput.style.width = "80%";
+  nameInput.style.flex = "none";
+  nameInput.style.textAlign = "center";
+  nameInput.maxLength = 32;
+  nameInput.placeholder = randomDefaultName;
+  nameInput.value = username;
+  const loginBtn = document.createElement("button");
+  loginBtn.className = "btn";
+  loginBtn.textContent = "开始聊天";
+  loginEl.appendChild(loginH3);
+  loginEl.appendChild(loginP);
+  loginEl.appendChild(nameInput);
+  loginEl.appendChild(loginBtn);
+  winEl.appendChild(loginEl);
+
+  // Chat Area
+  const chatAreaEl = document.createElement("div");
+  chatAreaEl.className = "chat-area hidden";
+  const historyTipEl = document.createElement("div");
+  historyTipEl.className = "history-tip hidden";
+  historyTipEl.textContent = "加载历史...";
+  const msgContainerEl = document.createElement("div");
+  msgContainerEl.style.display = "flex";
+  msgContainerEl.style.flexDirection = "column";
+  msgContainerEl.style.gap = "10px";
+  const msgEndEl = document.createElement("div");
+  chatAreaEl.appendChild(historyTipEl);
+  chatAreaEl.appendChild(msgContainerEl);
+  chatAreaEl.appendChild(msgEndEl);
+  winEl.appendChild(chatAreaEl);
+
+  // Input Bar
+  const inputBarEl = document.createElement("div");
+  inputBarEl.className = "input-bar hidden";
+
+  let uploadBtn = null;
+  let fileInput = null;
+  if (UPLOAD_URL) {
+    uploadBtn = document.createElement("button");
+    uploadBtn.className = "btn btn-upload";
+    uploadBtn.title = "上传图片";
+    uploadBtn.textContent = "🖼";
+
+    fileInput = document.createElement("input");
+    fileInput.type = "file";
+    fileInput.accept = "image/*";
+    fileInput.className = "hidden";
+
+    inputBarEl.appendChild(uploadBtn);
+    inputBarEl.appendChild(fileInput);
+  }
+
+  const msgInput = document.createElement("input");
+  msgInput.type = "text";
+  msgInput.className = "text-input";
+  msgInput.maxLength = 2000;
+  msgInput.placeholder = UPLOAD_URL ? "输入消息...（输入框内可粘贴图片）" : "输入消息...";
+
+  const sendBtn = document.createElement("button");
+  sendBtn.className = "btn";
+  sendBtn.textContent = "发送";
+  sendBtn.disabled = true;
+
+  inputBarEl.appendChild(msgInput);
+  inputBarEl.appendChild(sendBtn);
+  winEl.appendChild(inputBarEl);
+
+  // Floating Ball
+  const ballEl = document.createElement("div");
+  ballEl.className = "ball";
+  const ballIconEl = document.createElement("span");
+  ballIconEl.style.display = "flex";
+  const badgeEl = document.createElement("div");
+  badgeEl.className = "badge hidden";
+  ballEl.appendChild(ballIconEl);
+  ballEl.appendChild(badgeEl);
+
+  const SVG_CHAT =
+    '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>';
+  const SVG_CLOSE =
+    '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>';
+
+  shadow.appendChild(winEl);
+  shadow.appendChild(ballEl);
+
+  // --- UI 更新逻辑 ---
+  const isMobile = () => window.innerWidth <= 768;
+
+  const updatePositions = () => {
+    pos.x = Math.max(0, Math.min(pos.x, window.innerWidth - ballSize));
+    pos.y = Math.max(0, Math.min(pos.y, window.innerHeight - ballSize));
+    ballEl.style.left = pos.x + "px";
+    ballEl.style.top = pos.y + "px";
+
+    if (isMobile()) {
+      winEl.classList.add("mobile");
+    } else {
+      winEl.classList.remove("mobile");
+      const w = 350,
+        h = 500,
+        gap = 15;
+      let left = pos.x - w + ballSize;
+      let top = pos.y - h - gap;
+      if (left < 0) left = pos.x;
+      if (top < 0) top = pos.y + ballSize + gap;
+      left = Math.max(8, Math.min(left, window.innerWidth - w - 8));
+      top = Math.max(8, Math.min(top, window.innerHeight - h - 8));
+      winEl.style.left = left + "px";
+      winEl.style.top = top + "px";
+    }
+  };
+
+  const updateAnnouncementUI = () => {
+    const visible = !!announcement && !annClosed;
+    annEl.classList.toggle("hidden", !visible);
+    if (visible) renderAnnouncementNodes(annTextEl, announcement);
+
+    const unread = annUpdatedAt > annSeen;
+    badgeEl.classList.toggle("hidden", isOpen || !unread);
+  };
+
+  const updateSendButton = () => {
+    sendBtn.disabled = isSending || !msgInput.value.trim();
+    sendBtn.textContent = isSending ? "..." : "发送";
+    msgInput.disabled = isSending;
+    if (uploadBtn) {
+      uploadBtn.disabled = isSending;
+      uploadBtn.textContent = isSending ? "…" : "🖼";
+    }
+  };
+
+  const renderView = () => {
+    winEl.classList.toggle("hidden", !isOpen);
+    ballEl.classList.toggle("active", isOpen);
+    ballIconEl.innerHTML = isOpen ? SVG_CLOSE : SVG_CHAT;
+    settingsBtn.classList.toggle("hidden", !isLoggedIn);
+    loginEl.classList.toggle("hidden", isLoggedIn);
+    chatAreaEl.classList.toggle("hidden", !isLoggedIn);
+    inputBarEl.classList.toggle("hidden", !isLoggedIn);
+    updateAnnouncementUI();
+    updatePositions();
+    if (isOpen && !isLoggedIn) {
+      nameInput.value = username;
+      nameInput.focus();
+    }
+  };
+
+  const createMessageNode = (m) => {
+    const isMe = m.session_id === sessionID;
+    const row = document.createElement("div");
+    row.className = "msg-row" + (isMe ? " me" : "");
+    row.dataset.id = String(m.id);
+
+    if (!isMe) {
+      const userEl = document.createElement("span");
+      userEl.className = "username";
+      userEl.textContent = m.username;
+      userEl.title = `ID: ${m.ip_hash || ""}\nUA: ${m.ua || ""}\nRef: ${m.referer || ""}`;
+      row.appendChild(userEl);
+    }
+
+    const bubble = document.createElement("div");
+    bubble.className = "bubble";
+
+    if (isTrustedImageUrl(m.content)) {
+      bubble.classList.add("img-bubble");
+      const img = document.createElement("img");
+      img.src = m.content;
+      img.alt = "图片";
+      img.loading = "lazy";
+      img.addEventListener("click", () => {
+        window.open(m.content, "_blank", "noopener,noreferrer");
+      });
+      bubble.appendChild(img);
+    } else {
+      bubble.textContent = m.content;
+    }
+
+    row.appendChild(bubble);
+    return row;
+  };
+
+  const scrollToBottom = (smooth) => {
+    msgEndEl.scrollIntoView({ behavior: smooth ? "smooth" : "auto" });
+  };
+
+  const isNearBottom = () => {
+    return chatAreaEl.scrollHeight - chatAreaEl.scrollTop - chatAreaEl.clientHeight < 120;
+  };
+
+  const appendMessages = (list, forceScroll) => {
+    const shouldScroll = forceScroll || isNearBottom();
+    let added = 0;
+    for (const m of list) {
+      if (!m || messageIds.has(m.id)) continue;
+      messageIds.add(m.id);
+      messages.push(m);
+      if (m.id > lastId) lastId = m.id;
+      msgContainerEl.appendChild(createMessageNode(m));
+      added++;
+    }
+    if (added > 0 && shouldScroll) {
+      scrollToBottom(true);
+    }
+  };
+
+  const prependMessages = (list) => {
+    const prevHeight = chatAreaEl.scrollHeight;
+    const frag = document.createDocumentFragment();
+    const fresh = [];
+    for (const m of list) {
+      if (!m || messageIds.has(m.id)) continue;
+      messageIds.add(m.id);
+      fresh.push(m);
+      frag.appendChild(createMessageNode(m));
+    }
+    if (fresh.length > 0) {
+      messages = fresh.concat(messages);
+      msgContainerEl.insertBefore(frag, msgContainerEl.firstChild);
+      chatAreaEl.scrollTop = chatAreaEl.scrollHeight - prevHeight;
+    }
+  };
+
+  // --- 网络逻辑 ---
+  const loadData = async (params, signal) => {
     try {
-      return await (await fetch(`${SERVER_URL}/api/messages?${new URLSearchParams(params)}`)).json();
-    } catch {
+      const qs = new URLSearchParams(params).toString();
+      const resp = await fetch(`${SERVER_URL}/api/messages?${qs}`, { signal });
+      if (!resp.ok) return [];
+      const data = await resp.json();
+      return Array.isArray(data) ? data : [];
+    } catch (_) {
       return [];
     }
   };
-  useEffect(() => {
-    if (!isLoggedIn || !isOpen) return;
-    let stopped = false;
-    // 用闭包变量维护 lastId（不能从 setMessages 的 updater 里读——React 的
-    // updater 异步执行，lastId 会一直是 0，导致 poll 每次 after_id=0 拿全部历史、
-    // 立即返回、忙循环「不停加载」）
-    let lastId = 0;
-    const pollLoop = async () => {
-      while (!stopped) {
-        try {
-          const resp = await fetch(`${SERVER_URL}/api/poll?after_id=${lastId}&timeout=25`);
-          if (stopped) return;
-          const newMsgs = await resp.json();
-          if (Array.isArray(newMsgs) && newMsgs.length > 0) {
-            lastId = newMsgs[newMsgs.length - 1].id;
-            const el = document.getElementById("msg-end");
-            const shouldScroll = el && el.getBoundingClientRect().top < window.innerHeight;
-            setMessages(curr => [...curr, ...newMsgs]);
-            if (shouldScroll || !el) setTimeout(scrollToBottom, 100);
-          }
-        } catch (e) {
-          // 网络错误：等一会再试（不终止循环）
-          await new Promise(r => setTimeout(r, 3000));
-        }
-      }
-    };
 
-    // 先拉最近 10 条，再用它们的最大 id 作为长轮询起点
-    loadData({
-      limit: 10
-    }).then(msgs => {
-      if (stopped) return;
-      setMessages(msgs);
-      lastId = msgs.length ? msgs[msgs.length - 1].id : 0;
-      setTimeout(scrollToBottom, 100);
-      pollLoop();
-    }).catch(() => {
-      if (!stopped) pollLoop();
-    });
-    return () => {
-      stopped = true;
-    };
-  }, [isLoggedIn, isOpen]);
-  const scrollToBottom = () => document.getElementById("msg-end")?.scrollIntoView({
-    behavior: "smooth"
-  });
-  const handleLoadHistory = async target => {
-    if (messages.length === 0 || loadingHistory) return;
-    setLoadingHistory(true);
-    const oldMsgs = await loadData({
-      before_id: messages[0].id,
-      limit: 10
-    });
-    if (oldMsgs.length > 0) {
-      const oldHeight = target.scrollHeight;
-      setMessages(prev => [...oldMsgs, ...prev]);
-      setTimeout(() => {
-        target.scrollTop = target.scrollHeight - oldHeight;
-      }, 0);
+  const stopPoll = () => {
+    if (pollAbort) {
+      pollAbort.abort();
+      pollAbort = null;
     }
-    setLoadingHistory(false);
-  };
-  const handleLogin = name => {
-    localStorage.setItem("chat_username", name);
-    setUsername(name);
-    setIsLoggedIn(true);
   };
 
-  // 【新增】处理设置点击（回到登录页）
-  const handleOpenSettings = () => {
-    setIsLoggedIn(false);
+  const startChatSession = async () => {
+    stopPoll();
+    if (!isOpen || !isLoggedIn) return;
+
+    const controller = new AbortController();
+    pollAbort = controller;
+    const { signal } = controller;
+
+    messages = [];
+    messageIds.clear();
+    msgContainerEl.textContent = "";
+    lastId = 0;
+    hasMoreHistory = true;
+
+    const initial = await loadData({ limit: 20 }, signal);
+    if (signal.aborted) return;
+    appendMessages(initial, true);
+    scrollToBottom(false);
+
+    while (!signal.aborted) {
+      try {
+        const resp = await fetch(
+          `${SERVER_URL}/api/poll?after_id=${lastId}&timeout=25`,
+          { signal }
+        );
+        if (signal.aborted) return;
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        const newMsgs = await resp.json();
+        if (Array.isArray(newMsgs) && newMsgs.length > 0) {
+          appendMessages(newMsgs, false);
+        }
+      } catch (e) {
+        if (signal.aborted) return;
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+    }
   };
-  const handleSend = async content => {
-    setIsSending(true);
+
+  const handleLoadHistory = async () => {
+    if (!hasMoreHistory || loadingHistory || messages.length === 0) return;
+    loadingHistory = true;
+    historyTipEl.classList.remove("hidden");
+    const oldMsgs = await loadData({ before_id: messages[0].id, limit: 20 });
+    if (oldMsgs.length < 20) hasMoreHistory = false;
+    prependMessages(oldMsgs);
+    loadingHistory = false;
+    historyTipEl.classList.add("hidden");
+  };
+
+  const sendMessage = async (content) => {
+    const trimmed = String(content || "").trim();
+    if (!trimmed || isSending) return;
+    isSending = true;
+    updateSendButton();
     try {
-      await fetch(`${SERVER_URL}/api/send`, {
+      const resp = await fetch(`${SERVER_URL}/api/send`, {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           session_id: sessionID,
           username,
-          content,
-          ua: navigator.userAgent,
-          referer: document.referrer || window.location.href
-        })
+          content: trimmed,
+        }),
       });
-      setTimeout(scrollToBottom, 200);
+      if (!resp.ok) throw new Error("发送失败 (" + resp.status + ")");
+      const saved = await resp.json();
+      // 立刻渲染并滚动，不再依赖 200ms 魔法延迟
+      appendMessages([saved], true);
+      msgInput.value = "";
     } catch (e) {
-      console.error(e);
+      console.error("send error:", e);
     } finally {
-      setIsSending(false);
+      isSending = false;
+      updateSendButton();
     }
   };
 
-  // 【图片上传】raw body PUT 到 upload.moonchan.xyz（见 KB moonchan-upload-api：
-  // 服务端只认 raw body，禁止 multipart/-F；文件名放 URL 路径）。上传成功后把返回
-  // 的图片 url 作为一条图片消息发到群里。
-  const handleUploadImage = async file => {
-    setIsSending(true);
+  const uploadImage = async (file) => {
+    if (!UPLOAD_URL || !file || isSending) return;
+    isSending = true;
+    updateSendButton();
     try {
       const fileName = encodeURIComponent(file.name || "image.png");
       const resp = await fetch(`${UPLOAD_URL}/${fileName}`, {
         method: "PUT",
-        headers: {
-          "Content-Type": file.type || "application/octet-stream"
-        },
-        body: file
+        headers: { "Content-Type": file.type || "application/octet-stream" },
+        body: file,
       });
-      if (!resp.ok) throw new Error(`upload failed: ${resp.status}`);
+      if (!resp.ok) throw new Error("upload failed: " + resp.status);
       const data = await resp.json();
-      const imgUrl = data.url;
-      if (!imgUrl) throw new Error("upload response missing url");
-      await fetch(`${SERVER_URL}/api/send`, {
+      if (!data || !data.url) throw new Error("upload response missing url");
+
+      const sendResp = await fetch(`${SERVER_URL}/api/send`, {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           session_id: sessionID,
           username,
-          content: imgUrl,
-          ua: navigator.userAgent,
-          referer: document.referrer || window.location.href
-        })
+          content: data.url,
+        }),
       });
-      setTimeout(scrollToBottom, 200);
+      if (sendResp.ok) {
+        const saved = await sendResp.json();
+        appendMessages([saved], true);
+      }
     } catch (e) {
       console.error("image upload error:", e);
       alert("图片上传失败：" + (e.message || e));
     } finally {
-      setIsSending(false);
+      isSending = false;
+      updateSendButton();
     }
   };
 
-  // 【Ctrl+V 粘贴图片】聊天窗打开时监听全局 paste：剪贴板里有图片就直接上传发送，
-  // 纯文字粘贴不拦截（保持默认行为）。
-  const uploadImageRef = useRef(handleUploadImage);
-  useEffect(() => {
-    uploadImageRef.current = handleUploadImage; // 每次 render 同步最新闭包（含 sessionID/username）
+  // --- 事件绑定 ---
+  // Pointer Events 拖拽：统一 PC/移动端，无 500ms 冷却 hack
+  let dragging = false;
+  let moved = false;
+  let dragStart = { x: 0, y: 0 };
+  let initialPos = { x: 0, y: 0 };
+
+  ballEl.addEventListener("pointerdown", (e) => {
+    dragging = true;
+    moved = false;
+    dragStart = { x: e.clientX, y: e.clientY };
+    initialPos = { x: pos.x, y: pos.y };
+    ballEl.setPointerCapture(e.pointerId);
+    ballEl.classList.add("dragging");
   });
-  useEffect(() => {
-    if (!isOpen) return;
-    const onPaste = e => {
+
+  ballEl.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    const dx = e.clientX - dragStart.x;
+    const dy = e.clientY - dragStart.y;
+    if (Math.hypot(dx, dy) > 4) moved = true;
+    pos.x = initialPos.x + dx;
+    pos.y = initialPos.y + dy;
+    updatePositions();
+  });
+
+  const endDrag = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    ballEl.classList.remove("dragging");
+    if (ballEl.hasPointerCapture(e.pointerId)) {
+      ballEl.releasePointerCapture(e.pointerId);
+    }
+    if (!moved) {
+      toggleOpen(!isOpen);
+    }
+  };
+  ballEl.addEventListener("pointerup", endDrag);
+  ballEl.addEventListener("pointercancel", endDrag);
+
+  const toggleOpen = (next) => {
+    isOpen = next;
+    if (isOpen && annUpdatedAt > annSeen) {
+      annSeen = annUpdatedAt;
+      localStorage.setItem("chat_ann_seen", String(annSeen));
+    }
+    renderView();
+    if (isOpen && isLoggedIn) {
+      startChatSession();
+    } else {
+      stopPoll();
+    }
+  };
+
+  closeBtn.addEventListener("click", () => toggleOpen(false));
+  annCloseBtn.addEventListener("click", () => {
+    annClosed = true;
+    updateAnnouncementUI();
+  });
+
+  settingsBtn.addEventListener("click", () => {
+    isLoggedIn = false;
+    stopPoll();
+    renderView();
+  });
+
+  const handleLoginSubmit = () => {
+    const finalName = nameInput.value.trim() || randomDefaultName;
+    username = finalName;
+    localStorage.setItem("chat_username", username);
+    isLoggedIn = true;
+    renderView();
+    startChatSession();
+  };
+  loginBtn.addEventListener("click", handleLoginSubmit);
+  nameInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") handleLoginSubmit();
+  });
+
+  chatAreaEl.addEventListener("scroll", () => {
+    if (chatAreaEl.scrollTop === 0) handleLoadHistory();
+  });
+
+  msgInput.addEventListener("input", updateSendButton);
+  msgInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing) {
+      e.preventDefault();
+      sendMessage(msgInput.value);
+    }
+  });
+  sendBtn.addEventListener("click", () => sendMessage(msgInput.value));
+
+  if (uploadBtn && fileInput) {
+    uploadBtn.addEventListener("click", () => fileInput.click());
+    fileInput.addEventListener("change", (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (file) uploadImage(file);
+      e.target.value = "";
+    });
+    // 仅在聊天输入框内粘贴图片时触发，绝不劫持宿主页面的 Ctrl+V
+    msgInput.addEventListener("paste", (e) => {
       const items = e.clipboardData && e.clipboardData.items;
       if (!items) return;
       for (let i = 0; i < items.length; i++) {
@@ -767,188 +847,35 @@ const ChatApp = () => {
           const file = it.getAsFile();
           if (file) {
             e.preventDefault();
-            if (!isSending) uploadImageRef.current(file);
+            uploadImage(file);
           }
           break;
         }
       }
-    };
-    document.addEventListener("paste", onPaste);
-    return () => document.removeEventListener("paste", onPaste);
-  }, [isOpen, isSending]);
-  const getWindowStyle = () => {
-    if (isMobile) return {
-      ...styles.windowMobile,
-      ...styles.reset
-    };
-    const w = 350,
-      h = 500,
-      ball = 48,
-      gap = 15;
-    let left = pos.x - w + ball;
-    let top = pos.y - h - gap;
-    if (left < 0) left = pos.x;
-    if (top < 0) top = pos.y + ball + gap;
-    return {
-      ...styles.windowPC,
-      ...styles.reset,
-      left: left + "px",
-      top: top + "px"
-    };
+    });
+  }
+
+  window.addEventListener("resize", updatePositions);
+
+  // 拉取公告
+  fetch(`${SERVER_URL}/api/announcement`)
+    .then((r) => (r.ok ? r.json() : null))
+    .then((d) => {
+      if (!d) return;
+      announcement = d.text || "";
+      annUpdatedAt = d.updated_at || 0;
+      updateAnnouncementUI();
+    })
+    .catch(() => {});
+
+  // 挂载到页面
+  const mount = () => {
+    document.body.appendChild(host);
+    renderView();
   };
-  const ballDynamicStyle = {
-    ...styles.ball,
-    left: pos.x + "px",
-    top: pos.y + "px",
-    opacity: isDragging || isHovered || isOpen ? 1.0 : 0.6,
-    transform: isDragging || isHovered ? "scale(1.1)" : "scale(1)"
-  };
-  return /*#__PURE__*/React.createElement(React.Fragment, null, isOpen && /*#__PURE__*/React.createElement("div", {
-    style: getWindowStyle()
-  }, /*#__PURE__*/React.createElement("div", {
-    style: {
-      ...styles.header,
-      ...styles.reset
-    }
-  }, /*#__PURE__*/React.createElement("span", {
-    style: styles.title
-  }, "\u7FA4\u804A\uFF08\u6D4B\u8BD5\u7248\uFF09"), /*#__PURE__*/React.createElement("div", {
-    style: styles.headerRight
-  }, isLoggedIn && /*#__PURE__*/React.createElement("div", {
-    style: styles.iconBtn,
-    onClick: handleOpenSettings,
-    title: "\u8BBE\u7F6E/\u4FEE\u6539\u6635\u79F0"
-  }, /*#__PURE__*/React.createElement("svg", {
-    width: "18",
-    height: "18",
-    viewBox: "0 0 24 24",
-    fill: "none",
-    stroke: "currentColor",
-    strokeWidth: "2",
-    strokeLinecap: "round",
-    strokeLinejoin: "round"
-  }, /*#__PURE__*/React.createElement("circle", {
-    cx: "12",
-    cy: "12",
-    r: "3"
-  }), /*#__PURE__*/React.createElement("path", {
-    d: "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"
-  }))), /*#__PURE__*/React.createElement("div", {
-    style: styles.iconBtn,
-    onClick: () => setIsOpen(false),
-    title: "\u5173\u95ED"
-  }, /*#__PURE__*/React.createElement("svg", {
-    width: "20",
-    height: "20",
-    viewBox: "0 0 24 24",
-    fill: "none",
-    stroke: "currentColor",
-    strokeWidth: "2",
-    strokeLinecap: "round",
-    strokeLinejoin: "round"
-  }, /*#__PURE__*/React.createElement("line", {
-    x1: "18",
-    y1: "6",
-    x2: "6",
-    y2: "18"
-  }), /*#__PURE__*/React.createElement("line", {
-    x1: "6",
-    y1: "6",
-    x2: "18",
-    y2: "18"
-  }))))), annVisible && /*#__PURE__*/React.createElement("div", {
-    style: {
-      padding: "8px 12px",
-      backgroundColor: "#fff7ed",
-      borderBottom: "1px solid #fed7aa",
-      color: "#9a3412",
-      fontSize: "13px",
-      display: "flex",
-      alignItems: "flex-start",
-      gap: "8px",
-      position: "relative"
-    }
-  }, /*#__PURE__*/React.createElement("span", {
-    style: {
-      flex: 1,
-      wordBreak: "break-word"
-    }
-  }, renderAnnouncement(announcement)), /*#__PURE__*/React.createElement("span", {
-    style: {
-      cursor: "pointer",
-      fontSize: "14px",
-      color: "#9a3412",
-      flex: "none",
-      lineHeight: "1"
-    },
-    onClick: () => setAnnClosed(true),
-    title: "\u5173\u95ED\u516C\u544A"
-  }, "\xD7")), !isLoggedIn ? /*#__PURE__*/React.createElement(LoginScreen, {
-    onLogin: handleLogin,
-    currentName: username
-  }) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(MessageList, {
-    messages: messages,
-    currentSessionID: sessionID,
-    isMobile: isMobile,
-    onLoadHistory: handleLoadHistory,
-    loadingHistory: loadingHistory
-  }), /*#__PURE__*/React.createElement(MessageInput, {
-    onSend: handleSend,
-    isSending: isSending,
-    onUploadImage: handleUploadImage,
-    isUploading: isSending
-  }))), /*#__PURE__*/React.createElement("div", {
-    style: ballDynamicStyle,
-    onMouseDown: handleDragStart,
-    onTouchStart: handleDragStart,
-    onMouseEnter: () => setIsHovered(true),
-    onMouseLeave: () => setIsHovered(false)
-  }, isOpen ? /*#__PURE__*/React.createElement("svg", {
-    width: "20",
-    height: "20",
-    viewBox: "0 0 24 24",
-    fill: "none",
-    stroke: "currentColor",
-    strokeWidth: "2",
-    strokeLinecap: "round",
-    strokeLinejoin: "round"
-  }, /*#__PURE__*/React.createElement("line", {
-    x1: "18",
-    y1: "6",
-    x2: "6",
-    y2: "18"
-  }), /*#__PURE__*/React.createElement("line", {
-    x1: "6",
-    y1: "6",
-    x2: "18",
-    y2: "18"
-  })) : /*#__PURE__*/React.createElement("svg", {
-    width: "20",
-    height: "20",
-    viewBox: "0 0 24 24",
-    fill: "none",
-    stroke: "currentColor",
-    strokeWidth: "2",
-    strokeLinecap: "round",
-    strokeLinejoin: "round"
-  }, /*#__PURE__*/React.createElement("path", {
-    d: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
-  })), !isOpen && annUnread && /*#__PURE__*/React.createElement("div", {
-    style: {
-      position: "absolute",
-      top: "2px",
-      right: "2px",
-      width: "12px",
-      height: "12px",
-      borderRadius: "50%",
-      backgroundColor: "#e5484d",
-      border: "2px solid #fff"
-    }
-  })));
-};
-const rootDiv = document.createElement("div");
-rootDiv.id = "chat-widget-root";
-rootDiv.style.all = "initial";
-document.body.appendChild(rootDiv);
-const root = ReactDOM.createRoot(rootDiv);
-root.render(/*#__PURE__*/React.createElement(ChatApp, null));
+  if (document.body) {
+    mount();
+  } else {
+    document.addEventListener("DOMContentLoaded", mount, { once: true });
+  }
+})();

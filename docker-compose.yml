@@ -3,9 +3,13 @@ services:
     image: inline-chat-server:v1
     container_name: inline-chat-server
     restart: always
-    network_mode: host
+    ports:
+      - "8765:8765"
     environment:
-      - APP_HOST=https://inline-chat.moonchan.xyz
-      - ADMIN_PASSWORD=1234Abcd   # 后台管理密码（/ 登录用）；不设则用默认 1234Abcd
+      - APP_HOST=${APP_HOST:-http://localhost:8765}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+      - IP_HASH_SALT=${IP_HASH_SALT:-}
+      - UPLOAD_URL=${UPLOAD_URL:-}
+      - TRUST_PROXY=${TRUST_PROXY:-true}
     volumes:
       - ./data:/app/runtime

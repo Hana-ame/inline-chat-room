@@ -1,24 +1,30 @@
 package main
 
 import (
+	"context"
 	"crypto/hmac"
-	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unicode/utf8"
 
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -26,167 +32,470 @@ import (
 //go:embed static
 var staticFiles embed.FS
 
+const (
+	maxBodyBytes     = 16 << 10 // 16 KiB
+	maxUsernameRunes = 32
+	maxContentRunes  = 2000
+	maxSessionLen    = 64
+	maxMessageLimit  = 100
+	defaultMsgLimit  = 20
+	maxPollTimeout   = 55
+	defaultPollSec   = 25
+	ringCapacity     = 500
+)
+
+type memAsset struct {
+	data        []byte
+	etag        string
+	contentType string
+	cacheCtrl   string
+}
+
 var (
 	appHost       string
+	uploadURL     string
+	corsOrigin    = "*"
+	trustProxy    bool
 	runtimeDir    = "./runtime"
 	dbPath        = filepath.Join(runtimeDir, "chat.db")
 	db            *sql.DB
-	dbLock        sync.Mutex
 	adminPassword string
-	adminSecret   []byte // 用于签发/校验 admin token
-	assetVersion  string // widget.js 内容指纹，用于版本化 URL 绕过 CF 长缓存
+	adminSecret   []byte
+	ipHashSalt    []byte
+	assetVersion  string
+	assets        = make(map[string]memAsset)
+
+	sendLimiter  = newRateLimiter(20, time.Minute)
+	loginLimiter = newRateLimiter(5, time.Minute)
+	msgCache     = newMsgRing(ringCapacity)
 )
 
+// --- 预序列化 JSON 环形缓冲区（热路径零 SQLite 读 + 零反射 Marshal） ---
+
+type cachedMsg struct {
+	id  int64
+	raw []byte
+}
+
+type msgRing struct {
+	mu      sync.RWMutex
+	items   []cachedMsg
+	head    int
+	count   int
+	evicted bool // 为 true 表示历史上有更早的消息未在环形缓冲区中
+}
+
+func newMsgRing(capacity int) *msgRing {
+	return &msgRing{
+		items: make([]cachedMsg, capacity),
+	}
+}
+
+func (r *msgRing) reset() {
+	r.mu.Lock()
+	r.head = 0
+	r.count = 0
+	r.evicted = false
+	for i := range r.items {
+		r.items[i] = cachedMsg{}
+	}
+	r.mu.Unlock()
+}
+
+func (r *msgRing) at(i int) cachedMsg {
+	return r.items[(r.head+i)%len(r.items)]
+}
+
+func (r *msgRing) push(id int64, raw []byte) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	capN := len(r.items)
+	if capN == 0 {
+		return
+	}
+	if r.count == capN {
+		r.items[r.head] = cachedMsg{id: id, raw: raw}
+		r.head = (r.head + 1) % capN
+		r.evicted = true
+	} else {
+		idx := (r.head + r.count) % capN
+		r.items[idx] = cachedMsg{id: id, raw: raw}
+		r.count++
+	}
+}
+
+func (r *msgRing) loadInitial(msgs []Message, hasOlder bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.head = 0
+	r.count = 0
+	r.evicted = hasOlder
+	capN := len(r.items)
+	if capN == 0 {
+		return
+	}
+	if len(msgs) > capN {
+		msgs = msgs[len(msgs)-capN:]
+		r.evicted = true
+	}
+	for i, m := range msgs {
+		raw, err := json.Marshal(m)
+		if err != nil {
+			continue
+		}
+		r.items[i] = cachedMsg{id: m.ID, raw: raw}
+		r.count++
+	}
+}
+
+func (r *msgRing) delete(id int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	pos := sort.Search(r.count, func(i int) bool {
+		return r.at(i).id >= id
+	})
+	if pos >= r.count || r.at(pos).id != id {
+		return
+	}
+	capN := len(r.items)
+	for i := pos; i < r.count-1; i++ {
+		dst := (r.head + i) % capN
+		src := (r.head + i + 1) % capN
+		r.items[dst] = r.items[src]
+	}
+	r.items[(r.head+r.count-1)%capN] = cachedMsg{}
+	r.count--
+}
+
+// latest 返回最近 limit 条预序列化消息；ok=false 时需回源 SQLite
+func (r *msgRing) latest(limit int) (raws [][]byte, ok bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.count < limit && r.evicted {
+		return nil, false
+	}
+	n := limit
+	if r.count < n {
+		n = r.count
+	}
+	start := r.count - n
+	out := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		out[i] = r.at(start + i).raw
+	}
+	return out, true
+}
+
+// after 返回 id > afterID 的最多 limit 条预序列化消息；ok=false 时需回源 SQLite
+func (r *msgRing) after(afterID int64, limit int) (raws [][]byte, ok bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.count == 0 {
+		if !r.evicted {
+			return nil, true
+		}
+		return nil, false
+	}
+	newestID := r.at(r.count - 1).id
+	if afterID >= newestID {
+		return nil, true
+	}
+	oldestID := r.at(0).id
+	if afterID < oldestID && r.evicted {
+		return nil, false
+	}
+	pos := sort.Search(r.count, func(i int) bool {
+		return r.at(i).id > afterID
+	})
+	avail := r.count - pos
+	if avail > limit {
+		avail = limit
+	}
+	out := make([][]byte, avail)
+	for i := 0; i < avail; i++ {
+		out[i] = r.at(pos + i).raw
+	}
+	return out, true
+}
+
+// before 返回 id < beforeID 的最近 limit 条（按 id 升序）；ok=false 时需回源 SQLite
+func (r *msgRing) before(beforeID int64, limit int) (raws [][]byte, ok bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	pos := sort.Search(r.count, func(i int) bool {
+		return r.at(i).id >= beforeID
+	})
+	if pos < limit && r.evicted {
+		return nil, false
+	}
+	n := limit
+	if pos < n {
+		n = pos
+	}
+	start := pos - n
+	out := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		out[i] = r.at(start + i).raw
+	}
+	return out, true
+}
+
+func joinJSONArray(raws [][]byte) []byte {
+	if len(raws) == 0 {
+		return []byte("[]")
+	}
+	total := 2 + len(raws) - 1
+	for _, r := range raws {
+		total += len(r)
+	}
+	buf := make([]byte, 0, total)
+	buf = append(buf, '[')
+	for i, r := range raws {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, r...)
+	}
+	buf = append(buf, ']')
+	return buf
+}
+
+// --- 简单滑动窗口限流器 ---
+
+type rateLimiter struct {
+	mu      sync.Mutex
+	limit   int
+	window  time.Duration
+	entries map[string][]time.Time
+}
+
+func newRateLimiter(limit int, window time.Duration) *rateLimiter {
+	return &rateLimiter{
+		limit:   limit,
+		window:  window,
+		entries: make(map[string][]time.Time),
+	}
+}
+
+func (rl *rateLimiter) allow(key string) bool {
+	now := time.Now()
+	cutoff := now.Add(-rl.window)
+
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+
+	if len(rl.entries) > 4096 {
+		for k, ts := range rl.entries {
+			if len(ts) == 0 || ts[len(ts)-1].Before(cutoff) {
+				delete(rl.entries, k)
+			}
+		}
+	}
+
+	timestamps := rl.entries[key]
+	valid := timestamps[:0]
+	for _, t := range timestamps {
+		if t.After(cutoff) {
+			valid = append(valid, t)
+		}
+	}
+	if len(valid) >= rl.limit {
+		rl.entries[key] = valid
+		return false
+	}
+	rl.entries[key] = append(valid, now)
+	return true
+}
+
+func (rl *rateLimiter) reset() {
+	rl.mu.Lock()
+	rl.entries = make(map[string][]time.Time)
+	rl.mu.Unlock()
+}
+
 // --- 数据模型 ---
+
 type Message struct {
 	ID        int64  `json:"id"`
-	SessionID string `json:"session_id"` // 新增：用于区分设备的唯一ID
+	SessionID string `json:"session_id"`
 	Username  string `json:"username"`
 	Content   string `json:"content"`
 	UA        string `json:"ua"`
 	Referer   string `json:"referer"`
-	IPHash    string `json:"ip_hash"` // 新增：哈希后的IP（供显示，不明文泄露）
-	IP        string `json:"-"`       // 新增：明文IP，仅落盘、绝不进 JSON 响应
+	IPHash    string `json:"ip_hash"`
+	IP        string `json:"-"` // 明文 IP 仅落盘，绝不进公开 JSON 响应
 	CreatedAt int64  `json:"created_at"`
 }
 
 // --- 初始化 ---
 
 func initEnvironment() {
-	// 1. 获取环境变量
-	appHost = os.Getenv("APP_HOST")
+	appHost = strings.TrimRight(os.Getenv("APP_HOST"), "/")
 	if appHost == "" {
 		appHost = "http://localhost:8765"
-		fmt.Println("Warning: APP_HOST not set, defaulting to", appHost)
-	} else {
-		appHost = strings.TrimRight(appHost, "/")
+		log.Println("Warning: APP_HOST not set, defaulting to", appHost)
 	}
 
-	// 2. 创建 runtime 目录
+	uploadURL = strings.TrimRight(os.Getenv("UPLOAD_URL"), "/")
+
+	if v := strings.TrimSpace(os.Getenv("CORS_ORIGIN")); v != "" {
+		corsOrigin = v
+	}
+
+	tp := strings.TrimSpace(os.Getenv("TRUST_PROXY"))
+	trustProxy = strings.EqualFold(tp, "true") || tp == "1"
+
 	if err := os.MkdirAll(runtimeDir, 0755); err != nil {
 		log.Fatal("Failed to create runtime directory:", err)
 	}
 
-	// 3. 处理并保存静态文件到 runtime
-	processAndSaveFile("loader.js")
-	processAndSaveFile("widget.js")  // 构建期编译好的 JS（无 JSX），可浏览器缓存
-	processAndSaveFile("widget.jsx") // 保留源码副本供排障/兼容
+	initMemoryAssets()
 
-	// 3.5 计算 widget.js 内容指纹 -> 版本化 URL 用。
-	// 原因：Cloudflare zone 的 browser_cache_ttl=31天 会覆盖源站 Cache-Control，
-	// 改 widget.js 后浏览器/CF 仍拿旧版。loader.js 内容固定（每次 fetch 版本号再加载
-	// widget.js?v=<指纹>），所以改 widget.js 时 URL 变、自然绕过长缓存，无需 purge。
-	widgetContent, err := os.ReadFile(filepath.Join(runtimeDir, "widget.js"))
-	if err != nil {
-		log.Fatal("Failed to read runtime/widget.js:", err)
+	if salt := os.Getenv("IP_HASH_SALT"); salt != "" {
+		ipHashSalt = []byte(salt)
+	} else {
+		ipHashSalt = make([]byte, 32)
+		if _, err := rand.Read(ipHashSalt); err != nil {
+			log.Fatal("Failed to generate IP hash salt:", err)
+		}
+		log.Println("Warning: IP_HASH_SALT not set; generated ephemeral salt (IP hashes will change after restart)")
 	}
-	sum := sha256.Sum256(widgetContent)
-	assetVersion = hex.EncodeToString(sum[:])[:12]
-	fmt.Println("asset version:", assetVersion)
 
-	// 4. 初始化数据库
-	initDB()
-
-	// 5. Admin 配置：密码来自 env，未设置时用默认密码 1234Abcd；token 密钥随机生成
 	adminPassword = os.Getenv("ADMIN_PASSWORD")
 	if adminPassword == "" {
-		adminPassword = "1234Abcd"
-		log.Println("WARNING: ADMIN_PASSWORD not set -> using default password 1234Abcd (change it in docker-compose.yml)")
+		log.Println("INFO: ADMIN_PASSWORD not set -> admin endpoints are disabled")
 	}
 	adminSecret = make([]byte, 32)
 	if _, err := rand.Read(adminSecret); err != nil {
 		log.Fatal("Failed to generate admin secret:", err)
 	}
+
+	initDB()
 }
 
-func processAndSaveFile(filename string) {
-	// 从 embed 读取模板
-	contentBytes, err := staticFiles.ReadFile("static/" + filename)
-	if err != nil {
-		log.Fatalf("Failed to read template %s: %v", filename, err)
+func initMemoryAssets() {
+	load := func(filename, contentType, cacheCtrl string) memAsset {
+		raw, err := staticFiles.ReadFile("static/" + filename)
+		if err != nil {
+			log.Fatalf("Failed to read embedded static/%s: %v", filename, err)
+		}
+		replaced := strings.ReplaceAll(string(raw), "__API_HOST__", appHost)
+		replaced = strings.ReplaceAll(replaced, "__UPLOAD_URL__", uploadURL)
+		data := []byte(replaced)
+		sum := sha256.Sum256(data)
+		hash := hex.EncodeToString(sum[:])[:12]
+		return memAsset{
+			data:        data,
+			etag:        fmt.Sprintf(`"%s"`, hash),
+			contentType: contentType,
+			cacheCtrl:   cacheCtrl,
+		}
 	}
 
-	// 替换占位符
-	contentStr := string(contentBytes)
-	finalContent := strings.ReplaceAll(contentStr, "__API_HOST__", appHost)
-
-	// 写入 runtime 目录
-	destPath := filepath.Join(runtimeDir, filename)
-	err = os.WriteFile(destPath, []byte(finalContent), 0644)
-	if err != nil {
-		log.Fatalf("Failed to write runtime file %s: %v", destPath, err)
+	assets = map[string]memAsset{
+		"loader.js": load("loader.js", "application/javascript; charset=utf-8", "public, max-age=3600"),
+		"widget.js": load("widget.js", "application/javascript; charset=utf-8", "public, max-age=31536000, immutable"),
 	}
-	fmt.Printf("Generated runtime file: %s (API_HOST: %s)\n", destPath, appHost)
+	assetVersion = strings.Trim(assets["widget.js"].etag, `"`)
+	log.Println("Asset version:", assetVersion)
 }
 
 func initDB() {
 	var err error
-	db, err = sql.Open("sqlite3", dbPath)
+	dsn := fmt.Sprintf("file:%s?_journal_mode=WAL&_busy_timeout=5000", dbPath)
+	db, err = sql.Open("sqlite3", dsn)
 	if err != nil {
-		log.Fatal(err)
+		log.Fatal("DB Open Error:", err)
+	}
+	db.SetMaxOpenConns(1)
+
+	if err := db.Ping(); err != nil {
+		log.Fatal("DB Ping Error:", err)
 	}
 
-	// 更新表结构：增加了 session_id 和 ip_hash
 	query := `
-    CREATE TABLE IF NOT EXISTS messages (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        session_id TEXT,
-        username TEXT,
-        content TEXT,
-        ua TEXT,
-        referer TEXT,
-        ip_hash TEXT,
-        created_at INTEGER
-    );`
-	_, err = db.Exec(query)
-	if err != nil {
+	CREATE TABLE IF NOT EXISTS messages (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_id TEXT NOT NULL DEFAULT '',
+		username TEXT NOT NULL DEFAULT '',
+		content TEXT NOT NULL DEFAULT '',
+		ua TEXT NOT NULL DEFAULT '',
+		referer TEXT NOT NULL DEFAULT '',
+		ip_hash TEXT NOT NULL DEFAULT '',
+		ip TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL DEFAULT 0
+	);`
+	if _, err := db.Exec(query); err != nil {
 		log.Fatal("DB Init Error:", err)
 	}
 
-	// 迁移：给既有表补 ip 列（明文 IP，仅落盘用；新表已含）。SQLite 无 IF NOT EXISTS for COLUMN，用 PRAGMA 判列存在。
 	var hasIP int
 	if err := db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name='ip'").Scan(&hasIP); err != nil {
 		log.Fatal("DB PRAGMA Error:", err)
 	}
 	if hasIP == 0 {
-		if _, err := db.Exec("ALTER TABLE messages ADD COLUMN ip TEXT"); err != nil {
+		if _, err := db.Exec("ALTER TABLE messages ADD COLUMN ip TEXT NOT NULL DEFAULT ''"); err != nil {
 			log.Fatal("DB Migrate ip Error:", err)
 		}
-		fmt.Println("Migrated: added column messages.ip")
+		log.Println("Migrated: added column messages.ip")
 	}
 
-	// 公告表（单行：id=1 恒在，admin 更新 text/updated_at）
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS announcement (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        text TEXT NOT NULL DEFAULT '',
-        updated_at INTEGER NOT NULL DEFAULT 0
-    );`); err != nil {
+		id INTEGER PRIMARY KEY CHECK (id = 1),
+		text TEXT NOT NULL DEFAULT '',
+		updated_at INTEGER NOT NULL DEFAULT 0
+	);`); err != nil {
 		log.Fatal("DB announcement Error:", err)
 	}
-	var one int
-	if err := db.QueryRow("SELECT COUNT(*) FROM announcement WHERE id=1").Scan(&one); err != nil {
-		log.Fatal("DB announcement count Error:", err)
+	if _, err := db.Exec("INSERT OR IGNORE INTO announcement (id, text, updated_at) VALUES (1, '', 0)"); err != nil {
+		log.Fatal("DB announcement seed Error:", err)
 	}
-	if one == 0 {
-		if _, err := db.Exec("INSERT INTO announcement (id, text, updated_at) VALUES (1, '', 0)"); err != nil {
-			log.Fatal("DB announcement seed Error:", err)
-		}
-	}
+
+	warmupRingBuffer()
 }
 
-// 辅助：获取客户端IP
+func warmupRingBuffer() {
+	// 多查 1 条用来判断库里是否还有超出环形缓冲区容量的更早消息
+	rows, err := db.Query(
+		"SELECT id, session_id, username, content, ua, referer, ip_hash, COALESCE(ip,'') AS ip, created_at FROM messages ORDER BY id DESC LIMIT ?",
+		ringCapacity+1,
+	)
+	if err != nil {
+		log.Println("Warning: warmupRingBuffer failed:", err)
+		msgCache.reset()
+		return
+	}
+	defer rows.Close()
+
+	msgs, err := scanMessages(rows)
+	if err != nil {
+		log.Println("Warning: warmupRingBuffer scan failed:", err)
+		msgCache.reset()
+		return
+	}
+	hasOlder := len(msgs) > ringCapacity
+	if hasOlder {
+		msgs = msgs[:ringCapacity]
+	}
+	for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
+		msgs[i], msgs[j] = msgs[j], msgs[i]
+	}
+	msgCache.loadInitial(msgs, hasOlder)
+}
+
+// --- 工具函数 ---
+
 func getClientIP(r *http.Request) string {
-	// 1. 尝试从 X-Forwarded-For 获取 (Docker/Nginx 环境常用)
-	xForwardedFor := r.Header.Get("X-Forwarded-For")
-	if xForwardedFor != "" {
-		return strings.Split(xForwardedFor, ",")[0]
+	if trustProxy {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			if first := strings.TrimSpace(strings.Split(xff, ",")[0]); first != "" {
+				return first
+			}
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			return xri
+		}
 	}
-	// 2. 尝试从 X-Real-IP 获取
-	xRealIP := r.Header.Get("X-Real-IP")
-	if xRealIP != "" {
-		return xRealIP
-	}
-	// 3. 直接获取 RemoteAddr (通常包含端口)
 	ip, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
@@ -194,143 +503,270 @@ func getClientIP(r *http.Request) string {
 	return ip
 }
 
-// 辅助：Hash IP
 func hashIP(ip string) string {
-	hash := md5.Sum([]byte(ip + "salt_chat_2024")) // 加盐防止彩虹表
-	return hex.EncodeToString(hash[:])[:8]         // 只取前8位作为指纹
+	mac := hmac.New(sha256.New, ipHashSalt)
+	mac.Write([]byte(ip))
+	return hex.EncodeToString(mac.Sum(nil))[:8]
 }
 
-func enableCors(w *http.ResponseWriter) {
-	(*w).Header().Set("Access-Control-Allow-Origin", "*")
-	(*w).Header().Set("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
-	(*w).Header().Set("Access-Control-Allow-Headers", "Content-Type")
+func truncateRunes(s string, max int) string {
+	if utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	runes := []rune(s)
+	return string(runes[:max])
 }
 
-// 从磁盘 runtime 目录提供文件
-func handleRuntimeFile(filename string, contentType string) http.HandlerFunc {
+func enableCors(w http.ResponseWriter) {
+	w.Header().Set("Access-Control-Allow-Origin", corsOrigin)
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+}
+
+func writeJSON(w http.ResponseWriter, status int, v interface{}) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeRawJSON(w http.ResponseWriter, status int, data []byte) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst interface{}) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	return nil
+}
+
+// --- 静态资源（纯内存 + ETag） ---
+
+func handleMemoryAsset(filename string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		enableCors(&w)
-		filePath := filepath.Join(runtimeDir, filename)
-		content, err := os.ReadFile(filePath)
-		if err != nil {
-			http.Error(w, "File not found in runtime", 404)
+		enableCors(w)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		w.Header().Set("Content-Type", contentType)
-		if filename == "widget.js" {
-			// 版本化 URL 加载（?v=指纹），可长缓存 + immutable
-			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-		} else {
-			// loader.js 内容稳定，短缓存便于万一需要修
-			w.Header().Set("Cache-Control", "public, max-age=3600")
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
 		}
-		w.Write(content)
+		asset, ok := assets[filename]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", asset.contentType)
+		w.Header().Set("Cache-Control", asset.cacheCtrl)
+		w.Header().Set("ETag", asset.etag)
+		if r.Header.Get("If-None-Match") == asset.etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		_, _ = w.Write(asset.data)
 	}
 }
 
-// --- API Handlers (保持不变) ---
+// --- 公开消息 API ---
+
+func scanMessages(rows *sql.Rows) ([]Message, error) {
+	msgs := make([]Message, 0)
+	for rows.Next() {
+		var m Message
+		if err := rows.Scan(&m.ID, &m.SessionID, &m.Username, &m.Content, &m.UA, &m.Referer, &m.IPHash, &m.IP, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		msgs = append(msgs, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return msgs, nil
+}
 
 func handleMessages(w http.ResponseWriter, r *http.Request) {
-	enableCors(&w)
-	if r.Method == "OPTIONS" {
+	enableCors(w)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	limit := 10
-	afterID := 0
-	beforeID := 0
-
-	if l, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil {
-		limit = l
+	limit := defaultMsgLimit
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if l, err := strconv.Atoi(raw); err == nil {
+			limit = l
+		}
 	}
-	if a, err := strconv.Atoi(r.URL.Query().Get("after_id")); err == nil {
+	if limit < 1 {
+		limit = 1
+	} else if limit > maxMessageLimit {
+		limit = maxMessageLimit
+	}
+
+	var afterID int64
+	if a, err := strconv.ParseInt(r.URL.Query().Get("after_id"), 10, 64); err == nil && a > 0 {
 		afterID = a
 	}
-	if b, err := strconv.Atoi(r.URL.Query().Get("before_id")); err == nil {
+	var beforeID int64
+	if b, err := strconv.ParseInt(r.URL.Query().Get("before_id"), 10, 64); err == nil && b > 0 {
 		beforeID = b
 	}
 
-	query := "SELECT id, session_id, username, content, ua, referer, ip_hash, COALESCE(ip,'') AS ip, created_at FROM messages "
-	dbLock.Lock()
-	var rows *sql.Rows
-	var err error
+	// 热路径：优先从预序列化 Ring Buffer 零拷贝返回
 	if afterID > 0 {
-		query += fmt.Sprintf("WHERE id > %d ORDER BY id ASC", afterID)
-		rows, err = db.Query(query)
+		if raws, ok := msgCache.after(afterID, limit); ok {
+			writeRawJSON(w, http.StatusOK, joinJSONArray(raws))
+			return
+		}
 	} else if beforeID > 0 {
-		query += fmt.Sprintf("WHERE id < %d ORDER BY id DESC LIMIT %d", beforeID, limit)
-		rows, err = db.Query(query)
+		if raws, ok := msgCache.before(beforeID, limit); ok {
+			writeRawJSON(w, http.StatusOK, joinJSONArray(raws))
+			return
+		}
 	} else {
-		query += fmt.Sprintf("ORDER BY id DESC LIMIT %d", limit)
-		rows, err = db.Query(query)
+		if raws, ok := msgCache.latest(limit); ok {
+			writeRawJSON(w, http.StatusOK, joinJSONArray(raws))
+			return
+		}
 	}
-	dbLock.Unlock()
 
+	// 冷路径：超出环形缓冲区范围时回源 SQLite
+	const selectCols = "SELECT id, session_id, username, content, ua, referer, ip_hash, COALESCE(ip,'') AS ip, created_at FROM messages "
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if afterID > 0 {
+		rows, err = db.QueryContext(r.Context(), selectCols+"WHERE id > ? ORDER BY id ASC LIMIT ?", afterID, limit)
+	} else if beforeID > 0 {
+		rows, err = db.QueryContext(r.Context(), selectCols+"WHERE id < ? ORDER BY id DESC LIMIT ?", beforeID, limit)
+	} else {
+		rows, err = db.QueryContext(r.Context(), selectCols+"ORDER BY id DESC LIMIT ?", limit)
+	}
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		http.Error(w, "database error", http.StatusInternalServerError)
 		return
 	}
 	defer rows.Close()
 
-	var msgs []Message
-	for rows.Next() {
-		var m Message
-		// Scan 必须包含所有字段
-		rows.Scan(&m.ID, &m.SessionID, &m.Username, &m.Content, &m.UA, &m.Referer, &m.IPHash, &m.IP, &m.CreatedAt)
-		msgs = append(msgs, m)
+	msgs, err := scanMessages(rows)
+	if err != nil {
+		http.Error(w, "database scan error", http.StatusInternalServerError)
+		return
 	}
 	if afterID == 0 {
 		for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
 			msgs[i], msgs[j] = msgs[j], msgs[i]
 		}
 	}
-	if msgs == nil {
-		msgs = []Message{}
-	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(msgs)
+	writeJSON(w, http.StatusOK, msgs)
 }
 
 func handleSend(w http.ResponseWriter, r *http.Request) {
-	enableCors(&w)
-	if r.Method == "OPTIONS" {
+	enableCors(w)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	var m Message
-	if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
-		http.Error(w, err.Error(), 400)
-		return
-	}
-
-	m.CreatedAt = time.Now().Unix()
-
-	// 处理 IP Hash：ip_hash 只存哈希（供显示），ip 存明文（仅落盘，json:"-" 不出 JSON）
 	rawIP := getClientIP(r)
-	m.IPHash = hashIP(rawIP)
-	m.IP = rawIP
-
-	dbLock.Lock()
-	res, err := db.Exec("INSERT INTO messages (session_id, username, content, ua, referer, ip_hash, ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-		m.SessionID, m.Username, m.Content, m.UA, m.Referer, m.IPHash, m.IP, m.CreatedAt)
-	dbLock.Unlock()
-
-	if err != nil {
-		http.Error(w, err.Error(), 500)
+	if !sendLimiter.allow(rawIP) {
+		http.Error(w, "too many requests", http.StatusTooManyRequests)
 		return
 	}
-	id, _ := res.LastInsertId()
+
+	var req struct {
+		SessionID string `json:"session_id"`
+		Username  string `json:"username"`
+		Content   string `json:"content"`
+	}
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+
+	username := strings.TrimSpace(req.Username)
+	content := strings.TrimSpace(req.Content)
+	sessionID := strings.TrimSpace(req.SessionID)
+
+	if username == "" || utf8.RuneCountInString(username) > maxUsernameRunes {
+		http.Error(w, "invalid username", http.StatusBadRequest)
+		return
+	}
+	if content == "" || utf8.RuneCountInString(content) > maxContentRunes {
+		http.Error(w, "invalid content", http.StatusBadRequest)
+		return
+	}
+	if len(sessionID) > maxSessionLen {
+		http.Error(w, "invalid session_id", http.StatusBadRequest)
+		return
+	}
+
+	m := Message{
+		SessionID: sessionID,
+		Username:  username,
+		Content:   content,
+		UA:        truncateRunes(r.UserAgent(), 256),
+		Referer:   truncateRunes(r.Header.Get("Referer"), 512),
+		IPHash:    hashIP(rawIP),
+		IP:        rawIP,
+		CreatedAt: time.Now().Unix(),
+	}
+
+	res, err := db.ExecContext(
+		r.Context(),
+		"INSERT INTO messages (session_id, username, content, ua, referer, ip_hash, ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		m.SessionID, m.Username, m.Content, m.UA, m.Referer, m.IPHash, m.IP, m.CreatedAt,
+	)
+	if err != nil {
+		http.Error(w, "database error", http.StatusInternalServerError)
+		return
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		http.Error(w, "database error", http.StatusInternalServerError)
+		return
+	}
 	m.ID = id
 
-	// 唤醒长轮询等待者
+	// 序列化一次后直接写入 Ring Buffer 并复用于响应体
+	raw, err := json.Marshal(m)
+	if err != nil {
+		http.Error(w, "marshal error", http.StatusInternalServerError)
+		return
+	}
+	msgCache.push(m.ID, raw)
 	pollNotify()
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(m)
+	writeRawJSON(w, http.StatusOK, raw)
 }
 
 // --- 长轮询 ---
+
 var (
 	pollMu      sync.Mutex
 	pollWaiters = make(map[chan struct{}]struct{})
@@ -347,20 +783,47 @@ func pollNotify() {
 	pollMu.Unlock()
 }
 
-// handlePoll: GET /api/poll?after_id=N —— 挂起直到有 id>N 的新消息或超时，返回新消息数组。
-// 客户端用单连接循环代替 2s 短轮询；长轮询用标准库实现（WS 需额外依赖+nginx Upgrade 头）。
+func fetchMessagesAfterJSON(ctx context.Context, afterID int64, limit int) ([]byte, int, error) {
+	if raws, ok := msgCache.after(afterID, limit); ok {
+		return joinJSONArray(raws), len(raws), nil
+	}
+	rows, err := db.QueryContext(
+		ctx,
+		"SELECT id, session_id, username, content, ua, referer, ip_hash, COALESCE(ip,'') AS ip, created_at FROM messages WHERE id > ? ORDER BY id ASC LIMIT ?",
+		afterID, limit,
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	msgs, err := scanMessages(rows)
+	if err != nil {
+		return nil, 0, err
+	}
+	data, err := json.Marshal(msgs)
+	if err != nil {
+		return nil, 0, err
+	}
+	return data, len(msgs), nil
+}
+
 func handlePoll(w http.ResponseWriter, r *http.Request) {
-	enableCors(&w)
-	if r.Method == "OPTIONS" {
+	enableCors(w)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	afterID := 0
-	if a, err := strconv.Atoi(r.URL.Query().Get("after_id")); err == nil {
+	var afterID int64
+	if a, err := strconv.ParseInt(r.URL.Query().Get("after_id"), 10, 64); err == nil && a > 0 {
 		afterID = a
 	}
-	timeoutSec := 25
-	if t, err := strconv.Atoi(r.URL.Query().Get("timeout")); err == nil && t > 0 && t < 60 {
+	timeoutSec := defaultPollSec
+	if t, err := strconv.Atoi(r.URL.Query().Get("timeout")); err == nil && t >= 1 && t <= maxPollTimeout {
 		timeoutSec = t
 	}
 
@@ -374,97 +837,93 @@ func handlePoll(w http.ResponseWriter, r *http.Request) {
 		pollMu.Unlock()
 	}()
 
-	// 先查一次（防唤醒与查询之间的竞态）
-	msgs := fetchMessagesAfter(afterID)
-	if len(msgs) > 0 {
-		writeJSON(w, msgs)
+	data, count, err := fetchMessagesAfterJSON(r.Context(), afterID, maxMessageLimit)
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		http.Error(w, "database error", http.StatusInternalServerError)
+		return
+	}
+	if count > 0 {
+		writeRawJSON(w, http.StatusOK, data)
 		return
 	}
 
 	timer := time.NewTimer(time.Duration(timeoutSec) * time.Second)
 	defer timer.Stop()
+
 	select {
+	case <-r.Context().Done():
+		return
 	case <-ch:
-		msgs = fetchMessagesAfter(afterID)
+		data, _, err = fetchMessagesAfterJSON(r.Context(), afterID, maxMessageLimit)
+		if err != nil {
+			if r.Context().Err() != nil {
+				return
+			}
+			http.Error(w, "database error", http.StatusInternalServerError)
+			return
+		}
+		writeRawJSON(w, http.StatusOK, data)
 	case <-timer.C:
-		msgs = []Message{}
+		writeRawJSON(w, http.StatusOK, []byte("[]"))
 	}
-	writeJSON(w, msgs)
 }
 
-func fetchMessagesAfter(afterID int) []Message {
-	dbLock.Lock()
-	rows, err := db.Query("SELECT id, session_id, username, content, ua, referer, ip_hash, COALESCE(ip,'') AS ip, created_at FROM messages WHERE id > ? ORDER BY id ASC", afterID)
-	dbLock.Unlock()
-	if err != nil {
-		return []Message{}
-	}
-	defer rows.Close()
-	var msgs []Message
-	for rows.Next() {
-		var m Message
-		rows.Scan(&m.ID, &m.SessionID, &m.Username, &m.Content, &m.UA, &m.Referer, &m.IPHash, &m.IP, &m.CreatedAt)
-		msgs = append(msgs, m)
-	}
-	if msgs == nil {
-		msgs = []Message{}
-	}
-	return msgs
-}
-
-func writeJSON(w http.ResponseWriter, v interface{}) {
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(v)
-}
-
-// GET /api/version -> {"version":"<widget.js 指纹>"}
-// loader.js 每次运行都取它，用于加载 widget.js?v=<version>，绕过 CF 长缓存。
 func handleVersion(w http.ResponseWriter, r *http.Request) {
-	enableCors(&w)
-	if r.Method == "OPTIONS" {
+	enableCors(w)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	// 不缓存：确保拿到最新指纹
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, map[string]string{"version": assetVersion})
+	writeJSON(w, http.StatusOK, map[string]string{"version": assetVersion})
 }
 
 // --- 公告 ---
 
-func getAnnouncement() (string, int64) {
-	dbLock.Lock()
-	defer dbLock.Unlock()
+func getAnnouncement(ctx context.Context) (string, int64) {
 	var text string
 	var updatedAt int64
-	err := db.QueryRow("SELECT text, updated_at FROM announcement WHERE id=1").Scan(&text, &updatedAt)
-	if err != nil {
+	if err := db.QueryRowContext(ctx, "SELECT text, updated_at FROM announcement WHERE id=1").Scan(&text, &updatedAt); err != nil {
 		return "", 0
 	}
 	return text, updatedAt
 }
 
-// GET /api/announcement —— 公开：widget 读取公告（无鉴权）
 func handleAnnouncement(w http.ResponseWriter, r *http.Request) {
-	enableCors(&w)
-	if r.Method == "OPTIONS" {
+	enableCors(w)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	text, updatedAt := getAnnouncement()
-	writeJSON(w, map[string]interface{}{"text": text, "updated_at": updatedAt})
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	text, updatedAt := getAnnouncement(r.Context())
+	writeJSON(w, http.StatusOK, map[string]interface{}{"text": text, "updated_at": updatedAt})
 }
 
-// --- Admin 鉴权 ---
+// --- Admin 鉴权与管理接口 ---
 
-func issueAdminToken() (string, error) {
-	now := time.Now()
-	exp := now.Add(24 * time.Hour).Unix()
+func issueAdminToken() string {
+	exp := time.Now().Add(24 * time.Hour).Unix()
 	mac := hmac.New(sha256.New, adminSecret)
 	fmt.Fprintf(mac, "admin:%d", exp)
 	sig := hex.EncodeToString(mac.Sum(nil))
-	return fmt.Sprintf("%d.%s", exp, sig), nil
+	return fmt.Sprintf("%d.%s", exp, sig)
 }
 
 func verifyAdminToken(token string) bool {
+	if len(adminSecret) == 0 {
+		return false
+	}
 	parts := strings.SplitN(token, ".", 2)
 	if len(parts) != 2 {
 		return false
@@ -479,171 +938,229 @@ func verifyAdminToken(token string) bool {
 	return hmac.Equal([]byte(parts[1]), []byte(expected))
 }
 
-// adminAuth 包装：要求 Authorization: Bearer <token>
 func adminAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		enableCors(&w)
-		if r.Method == "OPTIONS" {
+		enableCors(w)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if adminPassword == "" {
+			http.Error(w, "admin disabled", http.StatusForbidden)
 			return
 		}
 		auth := r.Header.Get("Authorization")
+		if !strings.HasPrefix(auth, "Bearer ") {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
 		token := strings.TrimPrefix(auth, "Bearer ")
-		if adminPassword == "" || !verifyAdminToken(token) {
-			http.Error(w, "unauthorized", 401)
+		if !verifyAdminToken(token) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		next(w, r)
 	}
 }
 
-// POST /api/admin/login {"password": "..."} -> {"token": "..."}
 func handleAdminLogin(w http.ResponseWriter, r *http.Request) {
-	enableCors(&w)
-	if r.Method == "OPTIONS" {
+	enableCors(w)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	if adminPassword == "" {
-		http.Error(w, "admin disabled", 403)
+		http.Error(w, "admin disabled", http.StatusForbidden)
 		return
 	}
+	if !loginLimiter.allow(getClientIP(r)) {
+		http.Error(w, "too many login attempts", http.StatusTooManyRequests)
+		return
+	}
+
 	var req struct {
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "bad request", 400)
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	if req.Password != adminPassword {
-		http.Error(w, "unauthorized", 401)
+	if subtle.ConstantTimeCompare([]byte(req.Password), []byte(adminPassword)) != 1 {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	token, _ := issueAdminToken()
-	writeJSON(w, map[string]string{"token": token})
+	writeJSON(w, http.StatusOK, map[string]string{"token": issueAdminToken()})
 }
 
-// GET /api/admin/announcement —— admin 读当前公告
-// POST /api/admin/announcement {"text": "..."} —— admin 更新公告
 func handleAdminAnnouncement(w http.ResponseWriter, r *http.Request) {
-	if r.Method == "GET" {
-		text, updatedAt := getAnnouncement()
-		writeJSON(w, map[string]interface{}{"text": text, "updated_at": updatedAt})
-		return
-	}
-	if r.Method == "POST" {
+	switch r.Method {
+	case http.MethodGet:
+		text, updatedAt := getAnnouncement(r.Context())
+		writeJSON(w, http.StatusOK, map[string]interface{}{"text": text, "updated_at": updatedAt})
+	case http.MethodPost:
 		var req struct {
 			Text string `json:"text"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "bad request", 400)
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		text := strings.TrimSpace(req.Text)
+		text := truncateRunes(strings.TrimSpace(req.Text), maxContentRunes)
 		now := time.Now().Unix()
-		dbLock.Lock()
-		_, err := db.Exec("UPDATE announcement SET text=?, updated_at=? WHERE id=1", text, now)
-		dbLock.Unlock()
-		if err != nil {
-			http.Error(w, err.Error(), 500)
+		if _, err := db.ExecContext(r.Context(), "UPDATE announcement SET text=?, updated_at=? WHERE id=1", text, now); err != nil {
+			http.Error(w, "database error", http.StatusInternalServerError)
 			return
 		}
-		writeJSON(w, map[string]interface{}{"text": text, "updated_at": now})
-		return
+		writeJSON(w, http.StatusOK, map[string]interface{}{"text": text, "updated_at": now})
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
-	http.Error(w, "method not allowed", 405)
 }
 
-// GET /api/admin/messages?limit=100 —— admin 列出消息（含 ip 明文，仅 admin 可见）
 func handleAdminMessages(w http.ResponseWriter, r *http.Request) {
-	limit := 100
-	if l, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && l > 0 && l <= 500 {
-		limit = l
+	switch r.Method {
+	case http.MethodGet:
+		limit := 100
+		if l, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && l > 0 && l <= 500 {
+			limit = l
+		}
+		rows, err := db.QueryContext(
+			r.Context(),
+			"SELECT id, session_id, username, content, ua, referer, ip_hash, COALESCE(ip,'') AS ip, created_at FROM messages ORDER BY id DESC LIMIT ?",
+			limit,
+		)
+		if err != nil {
+			http.Error(w, "database error", http.StatusInternalServerError)
+			return
+		}
+		defer rows.Close()
+
+		type AdminMsg struct {
+			ID        int64  `json:"id"`
+			SessionID string `json:"session_id"`
+			Username  string `json:"username"`
+			Content   string `json:"content"`
+			UA        string `json:"ua"`
+			Referer   string `json:"referer"`
+			IPHash    string `json:"ip_hash"`
+			IP        string `json:"ip"`
+			CreatedAt int64  `json:"created_at"`
+		}
+		msgs := make([]AdminMsg, 0)
+		for rows.Next() {
+			var m AdminMsg
+			if err := rows.Scan(&m.ID, &m.SessionID, &m.Username, &m.Content, &m.UA, &m.Referer, &m.IPHash, &m.IP, &m.CreatedAt); err != nil {
+				http.Error(w, "database scan error", http.StatusInternalServerError)
+				return
+			}
+			msgs = append(msgs, m)
+		}
+		if err := rows.Err(); err != nil {
+			http.Error(w, "database error", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, msgs)
+
+	case http.MethodDelete:
+		id, err := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
+		if err != nil || id <= 0 {
+			http.Error(w, "bad id", http.StatusBadRequest)
+			return
+		}
+		res, err := db.ExecContext(r.Context(), "DELETE FROM messages WHERE id=?", id)
+		if err != nil {
+			http.Error(w, "database error", http.StatusInternalServerError)
+			return
+		}
+		affected, _ := res.RowsAffected()
+		if affected == 0 {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		msgCache.delete(id)
+		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "deleted": id})
+
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
-	dbLock.Lock()
-	rows, err := db.Query("SELECT id, session_id, username, content, ua, referer, ip_hash, COALESCE(ip,'') AS ip, created_at FROM messages ORDER BY id DESC LIMIT ?", limit)
-	dbLock.Unlock()
-	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
-	}
-	defer rows.Close()
-	type AdminMsg struct {
-		ID        int64  `json:"id"`
-		SessionID string `json:"session_id"`
-		Username  string `json:"username"`
-		Content   string `json:"content"`
-		UA        string `json:"ua"`
-		Referer   string `json:"referer"`
-		IPHash    string `json:"ip_hash"`
-		IP        string `json:"ip"` // 仅 admin 可见明文 IP
-		CreatedAt int64  `json:"created_at"`
-	}
-	var msgs []AdminMsg
-	for rows.Next() {
-		var m AdminMsg
-		rows.Scan(&m.ID, &m.SessionID, &m.Username, &m.Content, &m.UA, &m.Referer, &m.IPHash, &m.IP, &m.CreatedAt)
-		msgs = append(msgs, m)
-	}
-	if msgs == nil {
-		msgs = []AdminMsg{}
-	}
-	writeJSON(w, msgs)
 }
 
-// DELETE /api/admin/messages?id=N —— admin 删除单条消息
-func handleAdminDeleteMessage(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
-	if err != nil || id <= 0 {
-		http.Error(w, "bad id", 400)
-		return
-	}
-	dbLock.Lock()
-	_, err = db.Exec("DELETE FROM messages WHERE id=?", id)
-	dbLock.Unlock()
-	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
-	}
-	pollNotify()
-	writeJSON(w, map[string]interface{}{"ok": true, "deleted": id})
-}
-
-// GET / —— 后台管理页（登录 + 公告编辑 + 消息管理）
 func handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
 		return
 	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	page, err := staticFiles.ReadFile("static/admin.html")
 	if err != nil {
-		http.Error(w, "admin page not found", 404)
+		http.Error(w, "admin page not found", http.StatusNotFound)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Write(page)
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	_, _ = w.Write(page)
+}
+
+func newMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/loader.js", handleMemoryAsset("loader.js"))
+	mux.HandleFunc("/widget.js", handleMemoryAsset("widget.js"))
+
+	mux.HandleFunc("/api/messages", handleMessages)
+	mux.HandleFunc("/api/send", handleSend)
+	mux.HandleFunc("/api/poll", handlePoll)
+	mux.HandleFunc("/api/version", handleVersion)
+	mux.HandleFunc("/api/announcement", handleAnnouncement)
+
+	mux.HandleFunc("/api/admin/login", handleAdminLogin)
+	mux.HandleFunc("/api/admin/announcement", adminAuth(handleAdminAnnouncement))
+	mux.HandleFunc("/api/admin/messages", adminAuth(handleAdminMessages))
+	mux.HandleFunc("/", handleAdminPage)
+	return mux
 }
 
 func main() {
 	initEnvironment()
+	defer db.Close()
 
-	// 路由：此时从 runtime 文件夹读取文件（widget.js 是构建期编译好的，可缓存）
-	http.HandleFunc("/loader.js", handleRuntimeFile("loader.js", "application/javascript"))
-	http.HandleFunc("/widget.js", handleRuntimeFile("widget.js", "application/javascript"))
-	// 保留 /widget.jsx 兼容旧引用（仍从 runtime 读）
-	http.HandleFunc("/widget.jsx", handleRuntimeFile("widget.jsx", "text/plain"))
+	addr := os.Getenv("LISTEN_ADDR")
+	if addr == "" {
+		addr = ":8765"
+	}
 
-	http.HandleFunc("/api/messages", handleMessages)
-	http.HandleFunc("/api/send", handleSend)
-	http.HandleFunc("/api/poll", handlePoll)
-	http.HandleFunc("/api/version", handleVersion)
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           newMux(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 
-	// 公告 + 后台
-	http.HandleFunc("/api/announcement", handleAnnouncement)
-	http.HandleFunc("/api/admin/login", handleAdminLogin)
-	http.HandleFunc("/api/admin/announcement", adminAuth(handleAdminAnnouncement))
-	http.HandleFunc("/api/admin/messages", adminAuth(handleAdminMessages))
-	http.HandleFunc("/api/admin/messages/delete", adminAuth(handleAdminDeleteMessage))
-	http.HandleFunc("/", handleAdminPage) // 后台管理页（/ = 密码登录）
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
-	fmt.Println("Server running on :8765")
-	log.Fatal(http.ListenAndServe(":8765", nil))
+	go func() {
+		log.Println("Server running on", addr)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal("Server error:", err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Println("Shutting down server...")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Println("Shutdown error:", err)
+	}
 }
