@@ -140,12 +140,10 @@
   let announcement = "";
   let annUpdatedAt = 0;
   let annSeen = parseInt(localStorage.getItem("chat_ann_seen") || "0", 10);
-  // 广告弹窗：每个浏览器只自动弹一次（永久记住，不再随公告更新重复弹）。
-  // 兼容旧键：点过 ×（chat_ad_dismissed_at）或以前看过公告（chat_ann_seen>0）的都算已弹过。
-  let adDismissed =
-    localStorage.getItem("chat_ad_dismissed") === "1" ||
-    localStorage.getItem("chat_ad_dismissed_at") !== null ||
-    annSeen > 0;
+  // 广告弹窗：每条公告版本（updated_at）每个浏览器只自动弹一次。
+  // 弹出/点掉即把当前 updated_at 记进 chat_ad_dismissed_at，刷新不重复弹；
+  // 后台更新公告后 updated_at 变新，会再次自动弹一次。
+  let adDismissedAt = parseInt(localStorage.getItem("chat_ad_dismissed_at") || "0", 10);
   let annClosed = false;
 
   const ballSize = 48;
@@ -833,10 +831,11 @@
     }
   };
 
+  // 把“当前公告版本”记为已展示/已点掉：同版本不再自动弹，公告更新（updated_at 变新）后会再弹一次
   const dismissAnnouncementAd = () => {
-    if (adDismissed) return;
-    adDismissed = true;
-    localStorage.setItem("chat_ad_dismissed", "1");
+    if (!annUpdatedAt || annUpdatedAt <= adDismissedAt) return;
+    adDismissedAt = annUpdatedAt;
+    localStorage.setItem("chat_ad_dismissed_at", String(adDismissedAt));
   };
 
   closeBtn.addEventListener("click", () => {
@@ -915,10 +914,18 @@
       if (!d) return;
       announcement = d.text || "";
       annUpdatedAt = d.updated_at || 0;
-      // 广告：每个浏览器一辈子只自动弹一次（像“已打开的聊天窗”），
-      // 弹出即记为已展示（localStorage chat_ad_dismissed=1），刷新/换公告都不再自动弹；
-      // 点掉也是同一标志。之后只在悬浮球上亮红点，点开聊天窗公告条仍在顶部。
-      if (announcement && !adDismissed) {
+      // 广告：每条公告版本每个浏览器只自动弹一次（像“已打开的聊天窗”）：
+      // 弹出即写 chat_ad_dismissed_at=当前 updated_at，刷新不再重复弹；
+      // 后台更新公告（updated_at 变新）后，下次访问会再自动弹一次。
+      // 之前 d036618 误加的“永久只弹一次”标志 chat_ad_dismissed 在这里迁移为“当前版本已弹过”。
+      if (localStorage.getItem("chat_ad_dismissed") === "1") {
+        localStorage.removeItem("chat_ad_dismissed");
+        if (annUpdatedAt > adDismissedAt) {
+          adDismissedAt = annUpdatedAt;
+          localStorage.setItem("chat_ad_dismissed_at", String(adDismissedAt));
+        }
+      }
+      if (announcement && annUpdatedAt > adDismissedAt) {
         annClosed = false;
         dismissAnnouncementAd();
         toggleOpen(true);
