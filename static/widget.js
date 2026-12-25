@@ -140,7 +140,12 @@
   let announcement = "";
   let annUpdatedAt = 0;
   let annSeen = parseInt(localStorage.getItem("chat_ann_seen") || "0", 10);
-  let adDismissedAt = parseInt(localStorage.getItem("chat_ad_dismissed_at") || "0", 10);
+  // 广告弹窗：每个浏览器只自动弹一次（永久记住，不再随公告更新重复弹）。
+  // 兼容旧键：点过 ×（chat_ad_dismissed_at）或以前看过公告（chat_ann_seen>0）的都算已弹过。
+  let adDismissed =
+    localStorage.getItem("chat_ad_dismissed") === "1" ||
+    localStorage.getItem("chat_ad_dismissed_at") !== null ||
+    annSeen > 0;
   let annClosed = false;
 
   const ballSize = 48;
@@ -829,9 +834,9 @@
   };
 
   const dismissAnnouncementAd = () => {
-    if (!annUpdatedAt || annUpdatedAt <= adDismissedAt) return;
-    adDismissedAt = annUpdatedAt;
-    localStorage.setItem("chat_ad_dismissed_at", String(adDismissedAt));
+    if (adDismissed) return;
+    adDismissed = true;
+    localStorage.setItem("chat_ad_dismissed", "1");
   };
 
   closeBtn.addEventListener("click", () => {
@@ -910,11 +915,12 @@
       if (!d) return;
       announcement = d.text || "";
       annUpdatedAt = d.updated_at || 0;
-      // 有未点掉的公告（广告）时，默认就以“已打开的聊天窗”形态弹出；
-      // 用户点掉后记住该公告版本（localStorage chat_ad_dismissed_at），同版本不再自动弹；
-      // 管理员更新公告后 updated_at 变化，会再次自动弹出。
-      if (announcement && annUpdatedAt > adDismissedAt) {
+      // 广告：每个浏览器一辈子只自动弹一次（像“已打开的聊天窗”），
+      // 弹出即记为已展示（localStorage chat_ad_dismissed=1），刷新/换公告都不再自动弹；
+      // 点掉也是同一标志。之后只在悬浮球上亮红点，点开聊天窗公告条仍在顶部。
+      if (announcement && !adDismissed) {
         annClosed = false;
+        dismissAnnouncementAd();
         toggleOpen(true);
         return;
       }
