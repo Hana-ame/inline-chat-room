@@ -38,8 +38,6 @@
                  padding: 8px 12px; border-radius: 6px; font-size: 13px;
                  word-break: break-word; line-height: 1.6; }
   .ann-preview a { color: #c2410c; }
-  .ann-preview a img { display: block; max-width: 100%; max-height: 260px;
-                       margin: 6px 0; border-radius: 8px; border: none; }
 </style>
 </head>
 <body>
@@ -57,23 +55,17 @@
 
   <div id="panel" class="hidden">
     <div class="card">
-      <h2>广告公告（未读时默认弹窗；点掉/看过即已读，更新公告后再弹）</h2>
-      <textarea id="ann" placeholder="公告内容（文字 + 图片），留空则关闭公告"></textarea>
+      <h2>悬浮公告（窗口顶部 + 角标红点）</h2>
+      <textarea id="ann" placeholder="公告内容，留空则关闭公告"></textarea>
       <div class="hint">
         支持 Markdown 子集：<code>[显示文字](https://链接)</code> 可把显示文字与链接分开设置；
-        插图用 <code>![说明](https://图片链接)</code>，裸图片链接（带图片扩展名）也会自动成图；
-        也可以直接点下方「上传图片」选择本地图片，自动上传并插入公告、立即保存生效；
-        换行会保留。不解析 HTML（按纯文本渲染，防 XSS）。公告非空时，按原来“红点”的未读逻辑：
-        公告更新后每个浏览器自动弹一次（打开的聊天窗形态），弹出即算已读、刷新不再弹；
-        后台再次更新公告（updated_at 变新）会再自动弹一次；弹过之后只亮悬浮球红点，点开聊天窗时公告条仍在窗口顶部。
+        裸链接（https://...）也会自动转可点链接；换行会保留。不解析 HTML（按纯文本渲染，防 XSS）。
       </div>
       <div class="hint" style="margin-top:10px">前台预览：</div>
       <div class="ann-preview" id="annPreview"><span class="hint">（空公告，前台不显示）</span></div>
       <div class="row">
         <button id="saveAnn">保存公告</button>
         <button id="clearAnn" class="ghost">清空公告</button>
-        <button id="annUploadImg" class="ghost" type="button">上传图片</button>
-        <input type="file" id="annImgFile" accept="image/*" class="hidden">
         <span id="annStatus" class="hint"></span>
       </div>
     </div>
@@ -89,7 +81,6 @@
 (function () {
   "use strict";
   const $ = (id) => document.getElementById(id);
-  const UPLOAD_URL = "__UPLOAD_URL__";
   let token = localStorage.getItem("icr_admin_token") || "";
 
   function showErr(msg) { $("err").textContent = msg || ""; }
@@ -167,20 +158,6 @@
     return { url, tail };
   }
 
-  function appendBareImage(el, url, alt) {
-    const a = document.createElement("a");
-    a.href = url;
-    a.target = "_blank";
-    a.rel = "noopener noreferrer";
-    const img = document.createElement("img");
-    img.src = url;
-    img.alt = alt || "图片";
-    img.loading = "lazy";
-    img.referrerPolicy = "no-referrer";
-    a.appendChild(img);
-    el.appendChild(a);
-  }
-
   function updateAnnPreview() {
     const el = $("annPreview");
     el.textContent = "";
@@ -192,34 +169,27 @@
       el.appendChild(span);
       return;
     }
-    const re =
-      /!\[([^\]\n]*)\]\((https?:\/\/[^\s)]+)\)|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s]+|\r?\n/g;
+    const re = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s]+|\r?\n/g;
     let last = 0, m;
     while ((m = re.exec(src)) !== null) {
       if (m.index > last) el.appendChild(document.createTextNode(src.slice(last, m.index)));
       if (m[0] === "\n" || m[0] === "\r\n") {
         el.appendChild(document.createElement("br"));
       } else if (m[1] !== undefined) {
-        appendBareImage(el, m[2], m[1]);
-      } else if (m[3] !== undefined) {
         const a = document.createElement("a");
-        a.href = m[4];
+        a.href = m[2];
         a.target = "_blank";
         a.rel = "noopener noreferrer";
-        a.textContent = m[3];
+        a.textContent = m[1];
         el.appendChild(a);
       } else {
         const parts = splitBareUrl(m[0]);
-        if (/^https?:\/\//i.test(parts.url) && /\.(png|jpe?g|gif|webp|bmp|avif)(\?\S*)?$/i.test(parts.url)) {
-          appendBareImage(el, parts.url, "");
-        } else {
-          const a = document.createElement("a");
-          a.href = parts.url;
-          a.target = "_blank";
-          a.rel = "noopener noreferrer";
-          a.textContent = parts.url;
-          el.appendChild(a);
-        }
+        const a = document.createElement("a");
+        a.href = parts.url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.textContent = parts.url;
+        el.appendChild(a);
         if (parts.tail) el.appendChild(document.createTextNode(parts.tail));
       }
       last = re.lastIndex;
@@ -285,58 +255,11 @@
     } catch (e) { banner("加载消息失败：" + e.message); }
   }
 
-  async function uploadAnnImage(file) {
-    if (!file) return;
-    if (!/^image\//i.test(file.type || "")) {
-      banner("只能上传图片文件");
-      return;
-    }
-    if (!UPLOAD_URL || UPLOAD_URL.indexOf("__UPLOAD_URL__") === 0) {
-      banner("图片上传失败：服务端未配置 UPLOAD_URL");
-      return;
-    }
-    $("annStatus").textContent = "图片上传中…";
-    try {
-      const m = /\.([a-z0-9]+)$/i.exec(file.name || "");
-      const ext = m ? m[1].toLowerCase() : ((file.type.split("/")[1] || "png").toLowerCase().replace("jpeg", "jpg"));
-      const fileName = "ann-" + Date.now() + "." + ext;
-      const resp = await fetch(UPLOAD_URL + "/" + encodeURIComponent(fileName), {
-        method: "PUT",
-        headers: { "Content-Type": file.type || "application/octet-stream" },
-        body: file,
-      });
-      if (!resp.ok) throw new Error("HTTP " + resp.status);
-      const data = await resp.json();
-      if (!data || !data.url) throw new Error("返回缺少 url");
-      const ta = $("ann");
-      const snip = "![](" + data.url + ")";
-      const pos = typeof ta.selectionStart === "number" ? ta.selectionStart : ta.value.length;
-      const before = ta.value.slice(0, pos);
-      const after = ta.value.slice(pos);
-      let inserted = snip;
-      if (before && !before.endsWith("\n")) inserted = "\n" + inserted;
-      if (after && !after.startsWith("\n")) inserted = inserted + "\n";
-      ta.value = before + inserted + after;
-      updateAnnPreview();
-      await saveAnn(ta.value);
-      $("annStatus").textContent = "图片已上传并发布 " + new Date().toLocaleTimeString();
-    } catch (e) {
-      $("annStatus").textContent = "";
-      banner("图片上传失败：" + e.message);
-    }
-  }
-
   $("loginBtn").onclick = login;
   $("pw").addEventListener("keydown", (e) => { if (e.key === "Enter") login(); });
   $("saveAnn").onclick = () => saveAnn($("ann").value);
   $("clearAnn").onclick = () => { $("ann").value = ""; updateAnnPreview(); saveAnn(""); };
   $("ann").addEventListener("input", updateAnnPreview);
-  $("annUploadImg").onclick = () => $("annImgFile").click();
-  $("annImgFile").addEventListener("change", (e) => {
-    const file = e.target.files && e.target.files[0];
-    if (file) uploadAnnImage(file);
-    e.target.value = "";
-  });
   $("refreshMsgs").onclick = loadMessages;
 
   if (token) loadPanel();

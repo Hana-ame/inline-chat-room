@@ -1097,7 +1097,6 @@ func handleAdminPage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "admin page not found", http.StatusNotFound)
 		return
 	}
-	page = []byte(strings.ReplaceAll(string(page), "__UPLOAD_URL__", uploadURL))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method == http.MethodHead {
