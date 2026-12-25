@@ -55,11 +55,32 @@
     return { url, tail };
   };
 
+  const appendAnnouncementImage = (container, url, alt) => {
+    if (!/^https?:\/\/\S+$/i.test(url)) {
+      container.appendChild(document.createTextNode(alt || url));
+      return;
+    }
+    const a = document.createElement("a");
+    a.href = url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    const img = document.createElement("img");
+    img.src = url;
+    img.alt = alt || "图片";
+    img.loading = "lazy";
+    img.referrerPolicy = "no-referrer";
+    a.appendChild(img);
+    container.appendChild(a);
+  };
+
+  // 公告/广告插图：Markdown 图片语法 ![说明](https://图片)；
+  // 兼容裸图片 URL（带图片扩展名）自动成图；只放行 http(s)，不解析 HTML。
   const renderAnnouncementNodes = (container, text) => {
     container.textContent = "";
     if (!text) return;
     const src = String(text);
-    const re = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s]+|\r?\n/g;
+    const re =
+      /!\[([^\]\n]*)\]\((https?:\/\/[^\s)]+)\)|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s]+|\r?\n/g;
     let last = 0;
     let m;
     while ((m = re.exec(src)) !== null) {
@@ -69,20 +90,26 @@
       if (m[0] === "\n" || m[0] === "\r\n") {
         container.appendChild(document.createElement("br"));
       } else if (m[1] !== undefined) {
+        appendAnnouncementImage(container, m[2], m[1]);
+      } else if (m[3] !== undefined) {
         const a = document.createElement("a");
-        a.href = m[2];
+        a.href = m[4];
         a.target = "_blank";
         a.rel = "noopener noreferrer";
-        a.textContent = m[1];
+        a.textContent = m[3];
         container.appendChild(a);
       } else {
         const { url, tail } = splitAnnounceBareUrl(m[0]);
-        const a = document.createElement("a");
-        a.href = url;
-        a.target = "_blank";
-        a.rel = "noopener noreferrer";
-        a.textContent = url;
-        container.appendChild(a);
+        if (/^https?:\/\//i.test(url) && IMAGE_EXT_RE.test(url)) {
+          appendAnnouncementImage(container, url, "");
+        } else {
+          const a = document.createElement("a");
+          a.href = url;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = url;
+          container.appendChild(a);
+        }
         if (tail) container.appendChild(document.createTextNode(tail));
       }
       last = re.lastIndex;
@@ -113,6 +140,7 @@
   let announcement = "";
   let annUpdatedAt = 0;
   let annSeen = parseInt(localStorage.getItem("chat_ann_seen") || "0", 10);
+  // 广告弹窗直接用“以前红点”的未读逻辑：updated_at > 已读版本 annSeen(chat_ann_seen) 时自动弹出一次
   let annClosed = false;
 
   const ballSize = 48;
@@ -225,8 +253,16 @@
       align-items: flex-start;
       gap: 8px;
     }
-    .ann-text { flex: 1; word-break: break-word; }
+    .ann-text { flex: 1; word-break: break-word; min-width: 0; }
     .ann-text a { color: #c2410c; text-decoration: underline; word-break: break-all; }
+    .ann-text a img {
+      display: block;
+      max-width: 100%;
+      max-height: 200px;
+      margin: 6px 0;
+      border-radius: 8px;
+      border: none;
+    }
     .ann-close {
       background: none;
       border: none;
@@ -864,6 +900,14 @@
       if (!d) return;
       announcement = d.text || "";
       annUpdatedAt = d.updated_at || 0;
+      // 以前红点的逻辑变成弹出：公告未读（updated_at > chat_ann_seen）时，
+      // 默认以“已打开的聊天窗”形态自动弹一次；toggleOpen(true) 会立刻把 annSeen 写成 updated_at，
+      // 所以之后刷新不再弹（红点也消失）；后台更新公告导致 updated_at 变新，会再次自动弹一次。
+      if (announcement && annUpdatedAt > annSeen) {
+        annClosed = false;
+        toggleOpen(true);
+        return;
+      }
       updateAnnouncementUI();
     })
     .catch(() => {});
