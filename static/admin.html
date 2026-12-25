@@ -62,6 +62,7 @@
       <div class="hint">
         支持 Markdown 子集：<code>[显示文字](https://链接)</code> 可把显示文字与链接分开设置；
         插图用 <code>![说明](https://图片链接)</code>，裸图片链接（带图片扩展名）也会自动成图；
+        也可以直接点下方「上传图片」选择本地图片，自动上传并插入公告、立即保存生效；
         换行会保留。不解析 HTML（按纯文本渲染，防 XSS）。公告非空时，按原来“红点”的未读逻辑：
         公告更新后每个浏览器自动弹一次（打开的聊天窗形态），弹出即算已读、刷新不再弹；
         后台再次更新公告（updated_at 变新）会再自动弹一次；弹过之后只亮悬浮球红点，点开聊天窗时公告条仍在窗口顶部。
@@ -71,6 +72,8 @@
       <div class="row">
         <button id="saveAnn">保存公告</button>
         <button id="clearAnn" class="ghost">清空公告</button>
+        <button id="annUploadImg" class="ghost" type="button">上传图片</button>
+        <input type="file" id="annImgFile" accept="image/*" class="hidden">
         <span id="annStatus" class="hint"></span>
       </div>
     </div>
@@ -86,6 +89,7 @@
 (function () {
   "use strict";
   const $ = (id) => document.getElementById(id);
+  const UPLOAD_URL = "__UPLOAD_URL__";
   let token = localStorage.getItem("icr_admin_token") || "";
 
   function showErr(msg) { $("err").textContent = msg || ""; }
@@ -281,11 +285,58 @@
     } catch (e) { banner("加载消息失败：" + e.message); }
   }
 
+  async function uploadAnnImage(file) {
+    if (!file) return;
+    if (!/^image\//i.test(file.type || "")) {
+      banner("只能上传图片文件");
+      return;
+    }
+    if (!UPLOAD_URL || UPLOAD_URL.indexOf("__UPLOAD_URL__") === 0) {
+      banner("图片上传失败：服务端未配置 UPLOAD_URL");
+      return;
+    }
+    $("annStatus").textContent = "图片上传中…";
+    try {
+      const m = /\.([a-z0-9]+)$/i.exec(file.name || "");
+      const ext = m ? m[1].toLowerCase() : ((file.type.split("/")[1] || "png").toLowerCase().replace("jpeg", "jpg"));
+      const fileName = "ann-" + Date.now() + "." + ext;
+      const resp = await fetch(UPLOAD_URL + "/" + encodeURIComponent(fileName), {
+        method: "PUT",
+        headers: { "Content-Type": file.type || "application/octet-stream" },
+        body: file,
+      });
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      const data = await resp.json();
+      if (!data || !data.url) throw new Error("返回缺少 url");
+      const ta = $("ann");
+      const snip = "![](" + data.url + ")";
+      const pos = typeof ta.selectionStart === "number" ? ta.selectionStart : ta.value.length;
+      const before = ta.value.slice(0, pos);
+      const after = ta.value.slice(pos);
+      let inserted = snip;
+      if (before && !before.endsWith("\n")) inserted = "\n" + inserted;
+      if (after && !after.startsWith("\n")) inserted = inserted + "\n";
+      ta.value = before + inserted + after;
+      updateAnnPreview();
+      await saveAnn(ta.value);
+      $("annStatus").textContent = "图片已上传并发布 " + new Date().toLocaleTimeString();
+    } catch (e) {
+      $("annStatus").textContent = "";
+      banner("图片上传失败：" + e.message);
+    }
+  }
+
   $("loginBtn").onclick = login;
   $("pw").addEventListener("keydown", (e) => { if (e.key === "Enter") login(); });
   $("saveAnn").onclick = () => saveAnn($("ann").value);
   $("clearAnn").onclick = () => { $("ann").value = ""; updateAnnPreview(); saveAnn(""); };
   $("ann").addEventListener("input", updateAnnPreview);
+  $("annUploadImg").onclick = () => $("annImgFile").click();
+  $("annImgFile").addEventListener("change", (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (file) uploadAnnImage(file);
+    e.target.value = "";
+  });
   $("refreshMsgs").onclick = loadMessages;
 
   if (token) loadPanel();
