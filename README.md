@@ -18,3 +18,10 @@
 | `IP_HASH_SALT` | IP 匿名哈希的 HMAC 密钥；建议固定配置 | 启动时随机生成 |
 | `UPLOAD_URL` | 可选图床上传地址（raw body PUT）；留空则隐藏图片上传功能 | 空（关闭） |
 | `CORS_ORIGIN` | `Access-Control-Allow-Origin` 响应头 | `*` |
+
+## 公告（广告弹窗）
+
+- 公告文案在后台 `/` 编辑，非空时**默认自动以“已打开的聊天窗”形态弹出**（未登录游客看到欢迎/登录页 + 顶部公告，已登录用户看到聊天记录 + 顶部公告）。
+- 用户点掉（聊天窗右上角 × 或公告条 ×）后，浏览器记住该公告版本（`localStorage.chat_ad_dismissed_at` = 公告 `updated_at`）：同一版公告不再自动弹，只剩悬浮球（最高 z-index，始终在最上层）；重新打开聊天窗时公告条仍固定在窗口顶部。
+- 管理员重新保存公告会刷新 `updated_at`，下次访问会再次自动弹出。
+- 插图格式：在公告文本里写 Markdown 图片语法 `![说明](https://图片链接)`；为兼容旧公告，裸图片 URL（以 png/jpg/jpeg/gif/webp/bmp/avif 结尾）也自动渲染为图片；只放行 http(s)，不解析 HTML。

@@ -38,6 +38,8 @@
                  padding: 8px 12px; border-radius: 6px; font-size: 13px;
                  word-break: break-word; line-height: 1.6; }
   .ann-preview a { color: #c2410c; }
+  .ann-preview a img { display: block; max-width: 100%; max-height: 260px;
+                       margin: 6px 0; border-radius: 8px; border: none; }
 </style>
 </head>
 <body>
@@ -55,11 +57,13 @@
 
   <div id="panel" class="hidden">
     <div class="card">
-      <h2>悬浮公告（窗口顶部 + 角标红点）</h2>
-      <textarea id="ann" placeholder="公告内容，留空则关闭公告"></textarea>
+      <h2>广告公告（默认以已打开的聊天窗弹出；点掉后不再自动弹）</h2>
+      <textarea id="ann" placeholder="公告内容（文字 + 图片），留空则关闭公告"></textarea>
       <div class="hint">
         支持 Markdown 子集：<code>[显示文字](https://链接)</code> 可把显示文字与链接分开设置；
-        裸链接（https://...）也会自动转可点链接；换行会保留。不解析 HTML（按纯文本渲染，防 XSS）。
+        插图用 <code>![说明](https://图片链接)</code>，裸图片链接（带图片扩展名）也会自动成图；
+        换行会保留。不解析 HTML（按纯文本渲染，防 XSS）。公告非空时前台默认自动打开聊天窗展示；
+        用户点掉后同一条公告不再自动弹（悬浮球仍在最上层），重新保存公告会让它再次弹出。
       </div>
       <div class="hint" style="margin-top:10px">前台预览：</div>
       <div class="ann-preview" id="annPreview"><span class="hint">（空公告，前台不显示）</span></div>
@@ -158,6 +162,20 @@
     return { url, tail };
   }
 
+  function appendBareImage(el, url, alt) {
+    const a = document.createElement("a");
+    a.href = url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    const img = document.createElement("img");
+    img.src = url;
+    img.alt = alt || "图片";
+    img.loading = "lazy";
+    img.referrerPolicy = "no-referrer";
+    a.appendChild(img);
+    el.appendChild(a);
+  }
+
   function updateAnnPreview() {
     const el = $("annPreview");
     el.textContent = "";
@@ -169,27 +187,34 @@
       el.appendChild(span);
       return;
     }
-    const re = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s]+|\r?\n/g;
+    const re =
+      /!\[([^\]\n]*)\]\((https?:\/\/[^\s)]+)\)|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s]+|\r?\n/g;
     let last = 0, m;
     while ((m = re.exec(src)) !== null) {
       if (m.index > last) el.appendChild(document.createTextNode(src.slice(last, m.index)));
       if (m[0] === "\n" || m[0] === "\r\n") {
         el.appendChild(document.createElement("br"));
       } else if (m[1] !== undefined) {
+        appendBareImage(el, m[2], m[1]);
+      } else if (m[3] !== undefined) {
         const a = document.createElement("a");
-        a.href = m[2];
+        a.href = m[4];
         a.target = "_blank";
         a.rel = "noopener noreferrer";
-        a.textContent = m[1];
+        a.textContent = m[3];
         el.appendChild(a);
       } else {
         const parts = splitBareUrl(m[0]);
-        const a = document.createElement("a");
-        a.href = parts.url;
-        a.target = "_blank";
-        a.rel = "noopener noreferrer";
-        a.textContent = parts.url;
-        el.appendChild(a);
+        if (/^https?:\/\//i.test(parts.url) && /\.(png|jpe?g|gif|webp|bmp|avif)(\?\S*)?$/i.test(parts.url)) {
+          appendBareImage(el, parts.url, "");
+        } else {
+          const a = document.createElement("a");
+          a.href = parts.url;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = parts.url;
+          el.appendChild(a);
+        }
         if (parts.tail) el.appendChild(document.createTextNode(parts.tail));
       }
       last = re.lastIndex;
